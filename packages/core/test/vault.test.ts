@@ -175,12 +175,12 @@ describe("changePassphrase", () => {
 });
 
 describe("lock", () => {
-  it("zeroes the keys and makes the vault unusable", async () => {
+  it("frees the keys and makes the vault unusable", async () => {
     const { vault } = await newVault();
     const meta = vault.keys.meta.bytes;
     expect(meta.some((b) => b !== 0)).toBe(true);
     vault.lock();
-    expect(meta.every((b) => b === 0)).toBe(true);
+    expect(meta.length).toBe(0); // zeroed, freed and detached
     expect(vault.locked).toBe(true);
     expect(await errorName(() => vault.keys)).toBe("AuthError");
     expect(await errorName(() => vault.updateBody(() => {}))).toBe("AuthError");

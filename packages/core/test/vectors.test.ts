@@ -40,21 +40,21 @@ describe("primitives.json", () => {
     expect(hex(recoveryKek(r).bytes)).toBe(prim.recovery.recoveryKek);
   });
 
-  it.each(prim.recovery.acceptedInputs.map((c: Json, i: number) => [i, c]))(
+  it.each<[unknown, Json]>(prim.recovery.acceptedInputs.map((c: Json, i: number) => [i, c]))(
     "accepts recovery input %i",
     (_i, c: Json) => {
       expect(hex(wordsToRecoveryKey(c.input).bytes)).toBe(c.entropy);
     },
   );
 
-  it.each(prim.recovery.rejectedInputs.map((c: Json) => [c.reason, c]))(
+  it.each<[unknown, Json]>(prim.recovery.rejectedInputs.map((c: Json) => [c.reason, c]))(
     "rejects recovery input (%s)",
     async (_r, c: Json) => {
       expect(await errorName(() => wordsToRecoveryKey(c.input))).toBe("FormatError");
     },
   );
 
-  it.each(prim.argon2id.map((c: Json) => [c.label, c]))(
+  it.each<[unknown, Json]>(prim.argon2id.map((c: Json) => [c.label, c]))(
     "derives the Argon2id KEK (%s)",
     async (_l, c: Json) => {
       const passphrase = Buffer.from(c.passphraseUtf8, "hex").toString("utf8");
@@ -66,7 +66,7 @@ describe("primitives.json", () => {
     },
   );
 
-  it.each(prim.chunkIds.map((c: Json) => [c.type, c]))(
+  it.each<[unknown, Json]>(prim.chunkIds.map((c: Json) => [c.type, c]))(
     "computes chunk IDs (type 0x%s)",
     (_t, c: Json) => {
       expect(hex(chunkId(keyFromHex(c.key), c.type, Buffer.from(c.payload, "hex")))).toBe(c.id);
@@ -78,29 +78,35 @@ describe("envelope.json", () => {
   const env = vector("envelope.json");
   const vaultId = Buffer.from(env.vaultId, "hex");
 
-  it.each(env.positive.map((c: Json) => [c.label, c]))("opens %s", (_l, c: Json) => {
-    const payload = openEnvelope(Buffer.from(c.envelope, "hex"), {
-      expectedType: c.type,
-      key: keyByName(c.key),
-      vaultId,
-      name: c.name,
-      chunkIdKey: keys.chunkId,
-    });
-    expect(hex(payload)).toBe(c.payload);
-  });
-
-  it.each(env.negative.map((c: Json) => [c.label, c]))("rejects %s", async (_l, c: Json) => {
-    const name = await errorName(() =>
-      openEnvelope(Buffer.from(c.envelope, "hex"), {
-        expectedType: c.expectedType,
+  it.each<[unknown, Json]>(env.positive.map((c: Json) => [c.label, c]))(
+    "opens %s",
+    (_l, c: Json) => {
+      const payload = openEnvelope(Buffer.from(c.envelope, "hex"), {
+        expectedType: c.type,
         key: keyByName(c.key),
         vaultId,
         name: c.name,
         chunkIdKey: keys.chunkId,
-      }),
-    );
-    expect(name).toBe(c.error);
-  });
+      });
+      expect(hex(payload)).toBe(c.payload);
+    },
+  );
+
+  it.each<[unknown, Json]>(env.negative.map((c: Json) => [c.label, c]))(
+    "rejects %s",
+    async (_l, c: Json) => {
+      const name = await errorName(() =>
+        openEnvelope(Buffer.from(c.envelope, "hex"), {
+          expectedType: c.expectedType,
+          key: keyByName(c.key),
+          vaultId,
+          name: c.name,
+          chunkIdKey: keys.chunkId,
+        }),
+      );
+      expect(name).toBe(c.error);
+    },
+  );
 });
 
 describe("vault.json", () => {

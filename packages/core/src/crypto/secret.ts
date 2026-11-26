@@ -1,9 +1,15 @@
 import sodium from "sodium-native";
 import { NautilusError } from "../errors.js";
 
+// In sodium-native 4 but missing from @types/sodium-native. Zeroes, unmaps, and detaches the
+// buffer's ArrayBuffer, so a stale reference sees zero bytes rather than freed memory.
+const sodiumFree = (sodium as unknown as { sodium_free(buf: Buffer): void }).sodium_free;
+
 /**
  * Key material in libsodium secure memory (guarded pages, excluded from core dumps where the
- * OS allows). Call `dispose()` when done: it zeroes the bytes. Keys live only in the Node
+ * OS allows). Call `dispose()` when done: it zeroes and frees the memory. Each key holds
+ * several pages that garbage collection releases too late, so a process that makes many keys
+ * without disposing them runs out of mappings (about 16k keys on Linux defaults). Keys live only in the Node
  * process that runs the engine and must never be sent to a renderer.
  */
 export class SecretKey {
@@ -54,6 +60,7 @@ export class SecretKey {
   dispose(): void {
     if (this.#buf) {
       sodium.sodium_memzero(this.#buf);
+      sodiumFree(this.#buf);
       this.#buf = null;
     }
   }

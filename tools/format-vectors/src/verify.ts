@@ -169,7 +169,8 @@ const MAX_PAYLOAD: Record<number, number> = {
 function decompressBounded(frame: Uint8Array, max: number): Buffer {
   const out: Buffer[] = [];
   let total = 0;
-  const ds = new DecompressStream();
+  // Window at most the limit rounded up to a power of two (spec §6.2 step 6).
+  const ds = new DecompressStream({ windowLogMax: Math.max(10, Math.ceil(Math.log2(max))) });
   // Feed in small pieces and stop as soon as the limit is passed (spec §6.2 step 6).
   let err: unknown;
   ds.on("data", (b: Buffer) => {

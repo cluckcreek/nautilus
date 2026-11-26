@@ -29,6 +29,28 @@ pnpm vectors       # regenerate docs/format/test-vectors (output is deterministi
 pnpm vectors:verify
 ```
 
+### Fuzzing
+
+Every parser that reads stored bytes has a fuzz target in `packages/core/fuzz/targets.ts`. The
+same targets run three ways:
+
+- **Property tests** (fast-check) run in `pnpm test`. Set `NAUTILUS_FC_RUNS` to run more cases;
+  on failure, fast-check prints a seed you can replay with `NAUTILUS_FC_SEED`.
+- **Corpus replay**: `pnpm test` also runs every input in `packages/core/fuzz/corpus/`.
+- **Coverage-guided fuzzing** (Jazzer.js): `pnpm fuzz [target …] [--time <seconds>]`. Crashing
+  inputs go to `packages/core/fuzz/.work/crashers/`. Once the bug is fixed, copy the input into
+  `fuzz/corpus/<target>/` as `crash-<name>` so it stays a regression test.
+
+Jazzer needs glibc 2.38 or newer. On older Linux, such as Ubuntu 22.04, run it in a container:
+
+```sh
+pnpm build
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD/packages/core" \
+  node:22-trixie-slim node fuzz/dist/run.js --time 60
+```
+
+`pnpm fuzz:seeds` (in `packages/core`) regenerates the seed corpus after a format change.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -154,6 +154,25 @@ describe("sealEnvelope / openEnvelope", () => {
     });
   });
 
+  it("rejects a frame whose window is larger than the type allows (spec §6.2 step 6)", async () => {
+    // Hand-built frame: magic, descriptor 0x00 (no content size, not single-segment), window
+    // descriptor 10 + exponent, then one raw last block holding "A".
+    const frame = (windowLog: number) =>
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, (windowLog - 10) << 3, 0x09, 0x00, 0x00, 0x41]);
+    const sealWith = (body: Buffer) =>
+      sealRaw({
+        type: EnvelopeType.Snapshot,
+        key: keys.meta,
+        vaultId,
+        name,
+        plaintext: pad1024(Buffer.concat([Buffer.from([0x01]), body])),
+      });
+    // A snapshot's payload is at most 1 MiB, so a 1 MiB window is the largest accepted.
+    expect(open(sealWith(frame(20)))).toEqual(Buffer.from("A"));
+    expect(await errorName(() => open(sealWith(frame(21))))).toBe("FormatError");
+    expect(await errorName(() => open(sealWith(frame(27))))).toBe("FormatError"); // 128 MiB
+  });
+
   it("stops decompressing as soon as the limit is passed", async () => {
     // 64 MiB of zeros compresses to a few KiB; a lock allows only 4 KiB of payload.
     const bomb = compress(Buffer.alloc(64 * 1024 * 1024));

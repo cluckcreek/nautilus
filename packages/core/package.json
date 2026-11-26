@@ -16,7 +16,9 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run"
+    "test": "vitest run",
+    "fuzz": "tsc -b fuzz && node fuzz/dist/run.js",
+    "fuzz:seeds": "tsc -b fuzz && node fuzz/dist/make-seeds.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3",
@@ -26,6 +28,8 @@
     "zstd-napi": "^0.0.13"
   },
   "devDependencies": {
-    "@types/sodium-native": "^2.3.9"
+    "@jazzer.js/core": "^4.0.0",
+    "@types/sodium-native": "^2.3.9",
+    "fast-check": "^4.11.0"
   }
 }

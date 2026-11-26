@@ -1,9 +1,26 @@
 import { decode, encode, rfc8949EncodeOptions } from "cborg";
 import { FormatError, UnsupportedError } from "../errors.js";
 
+/** Reserved, never a map key (spec §3): a plain JS object can't hold it as data. */
+const RESERVED_KEY = "__proto__";
+
 /** Encode with RFC 8949 core deterministic encoding (spec §3). */
 export function cborEncode(value: unknown): Buffer {
+  checkNoReservedKeys(value);
   return Buffer.from(encode(value, rfc8949EncodeOptions));
+}
+
+function checkNoReservedKeys(root: unknown): void {
+  const stack = [root];
+  while (stack.length) {
+    const x = stack.pop();
+    if (Array.isArray(x)) stack.push(...x);
+    else if (x !== null && typeof x === "object" && !(x instanceof Uint8Array)) {
+      if (Object.hasOwn(x, RESERVED_KEY))
+        throw new FormatError(`CBOR map key ${RESERVED_KEY} is reserved`);
+      stack.push(...Object.values(x));
+    }
+  }
 }
 
 /**
@@ -44,7 +61,9 @@ function checkValues(x: unknown): void {
       checkValues(v);
     }
   } else if (x !== null && typeof x === "object" && !(x instanceof Uint8Array)) {
-    throw new FormatError("unexpected CBOR value");
+    // The only non-plain object cborg can yield here: it turns a "__proto__" map key into
+    // the object's prototype rather than a property.
+    throw new FormatError(`CBOR map key ${RESERVED_KEY} is reserved`);
   }
 }
 

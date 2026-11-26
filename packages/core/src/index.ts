@@ -46,6 +46,8 @@ export {
 export * from "./format/names.js";
 export {
   VaultDocument,
+  MAX_VAULT_JSON,
+  MAX_VAULT_JSON_DEPTH,
   parsePassphraseKdf,
   SUPPORTED_FEATURES,
   type KeySlotJson,

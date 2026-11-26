@@ -1,10 +1,9 @@
 import sodium from "sodium-native";
-import { compress } from "zstd-napi";
-import binding from "zstd-napi/binding.js";
 import { AuthError, FormatError, UnsupportedError } from "../errors.js";
 import { chunkId } from "../crypto/hash.js";
 import type { SecretKey } from "../crypto/secret.js";
 import { u16be } from "./encoding.js";
+import { zstdCompress, zstdDecompressBounded } from "./zstd.js";
 
 export const ENVELOPE_VERSION = 0x01;
 
@@ -90,7 +89,7 @@ export function sealEnvelope(o: SealOptions): Buffer {
   let flags = 0;
   let body: Uint8Array = o.payload;
   if (o.compress !== false && o.type !== EnvelopeType.KeySlot && o.payload.length >= 64) {
-    const z = compress(Buffer.from(o.payload.buffer, o.payload.byteOffset, o.payload.length));
+    const z = zstdCompress(o.payload);
     if (z.length < o.payload.length) {
       flags = FLAG_ZSTD;
       body = z;
@@ -175,7 +174,7 @@ export function openEnvelope(envelope: Uint8Array, o: OpenOptions): Buffer {
     const body = plaintext.subarray(1, end - 1);
     // 6. Bounded decompression.
     const max = MAX_PAYLOAD[type];
-    const payload = flags & FLAG_ZSTD ? decompressBounded(body, max) : Buffer.from(body);
+    const payload = flags & FLAG_ZSTD ? zstdDecompressBounded(body, max) : Buffer.from(body);
     if (payload.length > max) throw new FormatError("payload exceeds the limit for its type");
     // Chunk binding (spec §8.1).
     if (isChunkType(type)) {
@@ -191,34 +190,4 @@ export function openEnvelope(envelope: Uint8Array, o: OpenOptions): Buffer {
     // The caller gets its own copy; scrub the working buffer (key slots carry the VK).
     sodium.sodium_memzero(plaintext);
   }
-}
-
-const OUT_STEP = binding.dStreamOutSize();
-
-/**
- * Decompresses exactly one zstd frame, failing as soon as output passes `max`
- * (spec §6.2 step 6), so a small frame can't make us allocate gigabytes.
- */
-function decompressBounded(frame: Buffer, max: number): Buffer {
-  const dctx = new binding.DCtx();
-  const parts: Buffer[] = [];
-  let total = 0;
-  let pos = 0;
-  const out = Buffer.alloc(Math.min(OUT_STEP, max + 1));
-  for (;;) {
-    let ret: number, produced: number, consumed: number;
-    try {
-      [ret, produced, consumed] = dctx.decompressStream(out, frame.subarray(pos));
-    } catch (e) {
-      throw new FormatError(`invalid zstd frame: ${(e as Error).message}`, { cause: e });
-    }
-    pos += consumed;
-    total += produced;
-    if (total > max) throw new FormatError("decompressed payload exceeds the limit for its type");
-    if (produced > 0) parts.push(Buffer.from(out.subarray(0, produced)));
-    if (ret === 0) break; // frame complete
-    if (produced === 0 && consumed === 0) throw new FormatError("truncated zstd frame");
-  }
-  if (pos !== frame.length) throw new FormatError("trailing bytes after zstd frame");
-  return Buffer.concat(parts, total);
 }

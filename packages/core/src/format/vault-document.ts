@@ -5,6 +5,23 @@ import { fromB64u, toB64u } from "./encoding.js";
 /** Feature names this implementation understands in `requires` (spec §7.1). v1 defines none. */
 export const SUPPORTED_FEATURES: readonly string[] = [];
 
+/** Reader limits (spec §7): bounded so rewriting the document can't overflow the stack. */
+export const MAX_VAULT_JSON = 2 * 1024 * 1024;
+export const MAX_VAULT_JSON_DEPTH = 32;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Rejects nesting deeper than MAX_VAULT_JSON_DEPTH. Iterative, so depth itself can't hurt it. */
+function checkDepth(root: unknown): void {
+  const stack: [unknown, number][] = [[root, 1]];
+  while (stack.length) {
+    const [v, depth] = stack.pop()!;
+    if (typeof v !== "object" || v === null) continue;
+    if (depth > MAX_VAULT_JSON_DEPTH)
+      throw new FormatError(`vault.json nests deeper than ${MAX_VAULT_JSON_DEPTH} levels`);
+    for (const child of Object.values(v)) stack.push([child, depth + 1]);
+  }
+}
+
 type Json = Record<string, unknown>;
 const isObject = (x: unknown): x is Json =>
   typeof x === "object" && x !== null && !Array.isArray(x);
@@ -36,7 +53,17 @@ export class VaultDocument {
   }
 
   static parse(text: string | Uint8Array): VaultDocument {
-    const str = typeof text === "string" ? text : Buffer.from(text).toString("utf8");
+    const size = typeof text === "string" ? Buffer.byteLength(text, "utf8") : text.length;
+    if (size > MAX_VAULT_JSON) throw new FormatError("vault.json is larger than 2 MiB");
+    let str: string;
+    if (typeof text === "string") str = text;
+    else {
+      try {
+        str = utf8.decode(text);
+      } catch (e) {
+        throw new FormatError("vault.json is not valid UTF-8", { cause: e });
+      }
+    }
     if (str.charCodeAt(0) === 0xfeff)
       throw new FormatError("vault.json must not start with a byte order mark");
     let json: unknown;
@@ -45,6 +72,7 @@ export class VaultDocument {
     } catch (e) {
       throw new FormatError("vault.json is not valid JSON", { cause: e });
     }
+    checkDepth(json);
     if (!isObject(json)) throw new FormatError("vault.json must be a JSON object");
     if (json.format !== "nautilus-vault")
       throw new UnsupportedError("not a Nautilus vault (format field)");
