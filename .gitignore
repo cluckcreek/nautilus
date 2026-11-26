@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+.env
+.env.*
+.DS_Store
+__pycache__/
+.venv/
+# Local Claude Code config copy; contains account details, never commit.
+x.claude.json
+# This repo uses pnpm; a stray npm lockfile should not be committed.
+package-lock.json

@@ -1,0 +1,188 @@
+import { describe, expect, it } from "vitest";
+import {
+  ARGON2_TEST_PARAMS,
+  ConflictError,
+  createVault,
+  MemoryStore,
+  openVault,
+  VAULT_JSON_KEY,
+  type ObjectStore,
+} from "../src/index.js";
+import { errorName, hex, type Json } from "./helpers.js";
+
+const kdf = ARGON2_TEST_PARAMS;
+const PASS = "correct horse battery staple";
+
+async function newVault(store: ObjectStore = new MemoryStore()) {
+  const created = await createVault({ store, passphrase: PASS, kdf });
+  return { store, ...created };
+}
+
+const readJson = (store: MemoryStore): Json =>
+  JSON.parse(store.peek(VAULT_JSON_KEY)!.toString("utf8"));
+
+describe("createVault", () => {
+  it("writes a vault that unlocks with the passphrase and with the recovery words", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    expect(recoveryWords.split(" ")).toHaveLength(24);
+    const locked = await openVault(store);
+    const a = await locked.unlockWithPassphrase(PASS);
+    const b = await locked.unlockWithRecoveryWords(recoveryWords);
+    expect(a.keys.meta.equals(vault.keys.meta)).toBe(true);
+    expect(b.keys.data.equals(vault.keys.data)).toBe(true);
+    expect(a.body).toEqual({ v: 1, devices: [], fileRequests: [] });
+  });
+
+  it("writes exactly one passphrase slot and one recovery slot, and no key material in the clear", async () => {
+    const { store, vault } = await newVault();
+    const json = readJson(store as MemoryStore);
+    expect(json.keySlots.map((s: Json) => s.type)).toEqual(["passphrase", "recovery"]);
+    expect(json.keySlots[0].kdf).toMatchObject({
+      alg: "argon2id13",
+      opslimit: 2,
+      memlimit: 64 * 1024 * 1024,
+    });
+    const raw = (store as MemoryStore).peek(VAULT_JSON_KEY)!;
+    for (const k of [vault.keys.data, vault.keys.meta, vault.keys.chunkId]) {
+      expect(raw.includes(k.bytes)).toBe(false);
+      expect(raw.toString().includes(k.bytes.toString("base64url"))).toBe(false);
+    }
+  });
+
+  it("refuses to overwrite an existing vault", async () => {
+    const { store } = await newVault();
+    expect(await errorName(() => createVault({ store, passphrase: "other", kdf }))).toBe(
+      "VaultExistsError",
+    );
+  });
+});
+
+describe("unlocking", () => {
+  it("fails with AuthError for a wrong passphrase", async () => {
+    const { store } = await newVault();
+    expect(
+      await errorName(async () => (await openVault(store)).unlockWithPassphrase("wrong")),
+    ).toBe("AuthError");
+  });
+
+  it("fails with FormatError for mistyped words and AuthError for another vault's words", async () => {
+    const { store, recoveryWords } = await newVault();
+    const { recoveryWords: otherWords } = await newVault();
+    const locked = await openVault(store);
+    const typo = recoveryWords
+      .split(" ")
+      .map((w, i) => (i === 3 ? "zzzz" : w))
+      .join(" ");
+    expect(await errorName(() => locked.unlockWithRecoveryWords(typo))).toBe("FormatError");
+    expect(await errorName(() => locked.unlockWithRecoveryWords(otherWords))).toBe("AuthError");
+  });
+
+  it("rejects out-of-bounds Argon2id parameters before deriving", async () => {
+    const { store } = await newVault();
+    const json = readJson(store as MemoryStore);
+    json.keySlots[0].kdf.memlimit = 8 * 1024 ** 3; // 8 GiB
+    (store as MemoryStore).tamper(VAULT_JSON_KEY, Buffer.from(JSON.stringify(json)));
+    const start = Date.now();
+    expect(await errorName(async () => (await openVault(store)).unlockWithPassphrase(PASS))).toBe(
+      "FormatError",
+    );
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  it("refuses a vault that requires an unknown feature", async () => {
+    const { store } = await newVault();
+    const json = readJson(store as MemoryStore);
+    json.requires = ["shared-vaults-v2"];
+    (store as MemoryStore).tamper(VAULT_JSON_KEY, Buffer.from(JSON.stringify(json)));
+    expect(await errorName(() => openVault(store))).toBe("UnsupportedError");
+  });
+
+  it("rejects a key slot moved to another slot's id (binding name)", async () => {
+    const { store } = await newVault();
+    const json = readJson(store as MemoryStore);
+    json.keySlots[0].id = json.keySlots[1].id === "AAAAAAAAAAA" ? "AQAAAAAAAAA" : "AAAAAAAAAAA";
+    (store as MemoryStore).tamper(VAULT_JSON_KEY, Buffer.from(JSON.stringify(json)));
+    expect(await errorName(async () => (await openVault(store)).unlockWithPassphrase(PASS))).toBe(
+      "AuthError",
+    );
+  });
+});
+
+describe("changePassphrase", () => {
+  it("replaces the passphrase slot with a new id and salt; old passphrase stops working", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    const before = readJson(store as MemoryStore).keySlots[0];
+    await vault.changePassphrase("new passphrase", { kdf });
+    const after = readJson(store as MemoryStore).keySlots;
+    expect(after).toHaveLength(2);
+    expect(after[0].id).not.toBe(before.id);
+    expect(after[0].kdf.salt).not.toBe(before.kdf.salt);
+
+    const locked = await openVault(store);
+    expect(await errorName(() => locked.unlockWithPassphrase(PASS))).toBe("AuthError");
+    expect(
+      (await locked.unlockWithPassphrase("new passphrase")).keys.meta.equals(vault.keys.meta),
+    ).toBe(true);
+    expect(
+      (await locked.unlockWithRecoveryWords(recoveryWords)).keys.meta.equals(vault.keys.meta),
+    ).toBe(true);
+  });
+
+  it("re-reads and re-applies after losing a race with another device", async () => {
+    const { store, vault } = await newVault();
+    const other = await (await openVault(store)).unlockWithPassphrase(PASS);
+    const deviceId = Buffer.alloc(16, 7);
+    await other.updateBody((b) => {
+      b.devices.push({ id: deviceId, name: "Desktop", pub: Buffer.alloc(32, 1), added: 1 });
+    });
+    // `vault` still holds the old ETag, so its first write loses and it must retry.
+    await vault.changePassphrase("new passphrase", { kdf });
+    const reopened = await (await openVault(store)).unlockWithPassphrase("new passphrase");
+    expect(reopened.body.devices.map((d) => d.name)).toEqual(["Desktop"]);
+    expect(hex(reopened.body.devices[0]!.id)).toBe(hex(deviceId));
+  });
+
+  it("gives up with ConflictError if every attempt loses", async () => {
+    const { store, vault } = await newVault();
+    const alwaysConflict: ObjectStore = {
+      get: (k) => store.get(k),
+      head: (k) => store.head(k),
+      putIfAbsent: (k, b, o) => store.putIfAbsent(k, b, o),
+      putIfMatch: async () => {
+        throw new ConflictError("lost");
+      },
+      list: (p, o) => store.list(p, o),
+      delete: (k) => store.delete(k),
+    };
+    const v = await (await openVault(alwaysConflict)).unlockWithPassphrase(PASS);
+    expect(await errorName(() => v.changePassphrase("x", { kdf }))).toBe("ConflictError");
+    void vault;
+  });
+
+  it("refuses to write into a vault.json that was replaced by a different vault", async () => {
+    const { store, vault } = await newVault();
+    const intruder = await newVault();
+    // An adversary swaps in another vault's document; our ETag is now stale.
+    (store as MemoryStore).tamper(
+      VAULT_JSON_KEY,
+      (intruder.store as MemoryStore).peek(VAULT_JSON_KEY)!,
+    );
+    expect(await errorName(() => vault.changePassphrase("x", { kdf }))).toBe("AuthError");
+    expect(readJson(store as MemoryStore).vaultId).toBe(
+      readJson(intruder.store as MemoryStore).vaultId,
+    );
+  });
+});
+
+describe("lock", () => {
+  it("zeroes the keys and makes the vault unusable", async () => {
+    const { vault } = await newVault();
+    const meta = vault.keys.meta.bytes;
+    expect(meta.some((b) => b !== 0)).toBe(true);
+    vault.lock();
+    expect(meta.every((b) => b === 0)).toBe(true);
+    expect(vault.locked).toBe(true);
+    expect(await errorName(() => vault.keys)).toBe("AuthError");
+    expect(await errorName(() => vault.updateBody(() => {}))).toBe("AuthError");
+  });
+});

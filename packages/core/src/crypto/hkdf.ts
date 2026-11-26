@@ -1,0 +1,51 @@
+import { hkdfSync } from "node:crypto";
+import { SecretKey } from "./secret.js";
+
+/** Subkey `info` strings (spec §5.2). Changing any of these is a breaking format change. */
+export const SUBKEY_INFO = {
+  data: "nautilus/v1/data",
+  chunkId: "nautilus/v1/chunk-id",
+  meta: "nautilus/v1/meta",
+  localDb: "nautilus/v1/local-db",
+} as const;
+
+export const RECOVERY_KEK_INFO = "nautilus/v1/recovery-kek";
+
+/** HKDF-SHA256 (RFC 5869) with an empty salt and 32-byte output (spec §5.2, §5.4). */
+export function hkdfSha256(ikm: SecretKey, info: string): SecretKey {
+  const out = Buffer.from(
+    hkdfSync("sha256", ikm.bytes, Buffer.alloc(0), Buffer.from(info, "ascii"), 32),
+  );
+  return SecretKey.take(out);
+}
+
+export interface Subkeys {
+  /** Encrypts data chunks (type 0x10). */
+  readonly data: SecretKey;
+  /** Keys the hash that names chunks. */
+  readonly chunkId: SecretKey;
+  /** Encrypts every other vault object except key slots. */
+  readonly meta: SecretKey;
+  /** SQLCipher key for the local search index; never used in the bucket. */
+  readonly localDb: SecretKey;
+}
+
+export function deriveSubkeys(vk: SecretKey): Subkeys {
+  return {
+    data: hkdfSha256(vk, SUBKEY_INFO.data),
+    chunkId: hkdfSha256(vk, SUBKEY_INFO.chunkId),
+    meta: hkdfSha256(vk, SUBKEY_INFO.meta),
+    localDb: hkdfSha256(vk, SUBKEY_INFO.localDb),
+  };
+}
+
+export function disposeSubkeys(keys: Subkeys): void {
+  keys.data.dispose();
+  keys.chunkId.dispose();
+  keys.meta.dispose();
+  keys.localDb.dispose();
+}
+
+export function recoveryKek(recoveryKey: SecretKey): SecretKey {
+  return hkdfSha256(recoveryKey, RECOVERY_KEK_INFO);
+}

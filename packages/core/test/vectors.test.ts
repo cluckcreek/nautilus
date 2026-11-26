@@ -1,0 +1,224 @@
+/**
+ * @nautilus/core against docs/format/test-vectors. The vectors come from an independent
+ * generator (tools/format-vectors), so this is the check that core matches the spec.
+ */
+import { describe, expect, it } from "vitest";
+import {
+  argon2id,
+  chunkBindingName,
+  chunkId,
+  decodeBody,
+  deriveSubkeys,
+  EnvelopeType,
+  MemoryStore,
+  openEnvelope,
+  openVault,
+  recoveryKek,
+  recoveryKeyToWords,
+  VAULT_JSON_KEY,
+  wordsToRecoveryKey,
+  type SecretKey,
+} from "../src/index.js";
+import { errorName, hex, keyFromHex, vector, vectorText, type Json } from "./helpers.js";
+
+const prim = vector("primitives.json");
+const vk = keyFromHex(prim.subkeys.vk);
+const keys = deriveSubkeys(vk);
+const keyByName = (name: string): SecretKey => keys[name as "data" | "meta"];
+
+describe("primitives.json", () => {
+  it("derives the subkeys", () => {
+    expect(hex(keys.data.bytes)).toBe(prim.subkeys.data);
+    expect(hex(keys.chunkId.bytes)).toBe(prim.subkeys.chunkId);
+    expect(hex(keys.meta.bytes)).toBe(prim.subkeys.meta);
+    expect(hex(keys.localDb.bytes)).toBe(prim.subkeys.localDb);
+  });
+
+  it("encodes the recovery key as words and derives its KEK", () => {
+    const r = keyFromHex(prim.recovery.entropy);
+    expect(recoveryKeyToWords(r)).toBe(prim.recovery.words);
+    expect(hex(recoveryKek(r).bytes)).toBe(prim.recovery.recoveryKek);
+  });
+
+  it.each(prim.recovery.acceptedInputs.map((c: Json, i: number) => [i, c]))(
+    "accepts recovery input %i",
+    (_i, c: Json) => {
+      expect(hex(wordsToRecoveryKey(c.input).bytes)).toBe(c.entropy);
+    },
+  );
+
+  it.each(prim.recovery.rejectedInputs.map((c: Json) => [c.reason, c]))(
+    "rejects recovery input (%s)",
+    async (_r, c: Json) => {
+      expect(await errorName(() => wordsToRecoveryKey(c.input))).toBe("FormatError");
+    },
+  );
+
+  it.each(prim.argon2id.map((c: Json) => [c.label, c]))(
+    "derives the Argon2id KEK (%s)",
+    async (_l, c: Json) => {
+      const passphrase = Buffer.from(c.passphraseUtf8, "hex").toString("utf8");
+      const kek = await argon2id(passphrase, Buffer.from(c.salt, "hex"), {
+        opslimit: c.opslimit,
+        memlimit: c.memlimit,
+      });
+      expect(hex(kek.bytes)).toBe(c.kek);
+    },
+  );
+
+  it.each(prim.chunkIds.map((c: Json) => [c.type, c]))(
+    "computes chunk IDs (type 0x%s)",
+    (_t, c: Json) => {
+      expect(hex(chunkId(keyFromHex(c.key), c.type, Buffer.from(c.payload, "hex")))).toBe(c.id);
+    },
+  );
+});
+
+describe("envelope.json", () => {
+  const env = vector("envelope.json");
+  const vaultId = Buffer.from(env.vaultId, "hex");
+
+  it.each(env.positive.map((c: Json) => [c.label, c]))("opens %s", (_l, c: Json) => {
+    const payload = openEnvelope(Buffer.from(c.envelope, "hex"), {
+      expectedType: c.type,
+      key: keyByName(c.key),
+      vaultId,
+      name: c.name,
+      chunkIdKey: keys.chunkId,
+    });
+    expect(hex(payload)).toBe(c.payload);
+  });
+
+  it.each(env.negative.map((c: Json) => [c.label, c]))("rejects %s", async (_l, c: Json) => {
+    const name = await errorName(() =>
+      openEnvelope(Buffer.from(c.envelope, "hex"), {
+        expectedType: c.expectedType,
+        key: keyByName(c.key),
+        vaultId,
+        name: c.name,
+        chunkIdKey: keys.chunkId,
+      }),
+    );
+    expect(name).toBe(c.error);
+  });
+});
+
+describe("vault.json", () => {
+  const inputs = vector("vault-inputs.json");
+  const seeded = () => {
+    const store = new MemoryStore();
+    store.tamper(VAULT_JSON_KEY, Buffer.from(vectorText("vault.json")));
+    return store;
+  };
+
+  it("unlocks with the passphrase", async () => {
+    const v = await (await openVault(seeded())).unlockWithPassphrase(inputs.passphrase);
+    expect(hex(v.vaultId)).toBe(inputs.vaultId);
+    expect(hex(v.keys.meta.bytes)).toBe(prim.subkeys.meta);
+    expect(v.body.devices[0]?.name).toBe("Laptop");
+    expect(hex(v.body.fileRequests[0]!.priv)).toBe(inputs.body.decoded.fileRequests[0].priv);
+  });
+
+  it("unlocks with the recovery words", async () => {
+    const v = await (await openVault(seeded())).unlockWithRecoveryWords(inputs.recoveryWords);
+    expect(hex(v.keys.data.bytes)).toBe(prim.subkeys.data);
+  });
+
+  it("rejects a wrong passphrase with AuthError", async () => {
+    const locked = await openVault(seeded());
+    expect(await errorName(() => locked.unlockWithPassphrase(inputs.wrongPassphrase))).toBe(
+      "AuthError",
+    );
+  });
+
+  it("changing the passphrase keeps unknown fields, unknown slots, the body and the recovery slot", async () => {
+    const store = seeded();
+    const v = await (await openVault(store)).unlockWithPassphrase(inputs.passphrase);
+    const bodyBefore = v.document.json.body;
+    await v.changePassphrase("a new passphrase", {
+      kdf: { opslimit: 2, memlimit: 64 * 1024 * 1024 },
+    });
+
+    const after = JSON.parse(store.peek(VAULT_JSON_KEY)!.toString("utf8"));
+    expect(after.futureTopLevelField).toEqual({
+      note: "Readers ignore unknown top-level fields and writers preserve them.",
+    });
+    expect(after.keySlots.map((s: Json) => s.type)).toEqual([
+      "passphrase",
+      "recovery",
+      "member-x25519",
+    ]);
+    expect(after.keySlots[2].recipient).toBeDefined();
+    expect(after.body).toBe(bodyBefore);
+
+    const locked = await openVault(store);
+    expect(await errorName(() => locked.unlockWithPassphrase(inputs.passphrase))).toBe("AuthError");
+    expect(hex((await locked.unlockWithPassphrase("a new passphrase")).keys.meta.bytes)).toBe(
+      prim.subkeys.meta,
+    );
+    expect(hex((await locked.unlockWithRecoveryWords(inputs.recoveryWords)).keys.meta.bytes)).toBe(
+      prim.subkeys.meta,
+    );
+  });
+});
+
+describe("pack.json", () => {
+  const pk = vector("pack.json");
+  const vaultId = Buffer.from(pk.vaultId, "hex");
+
+  it("opens the trailer and every record it lists", () => {
+    const bytes = Buffer.from(pk.pack.bytes, "hex");
+    const tLen = bytes.readUInt32BE(bytes.length - 4);
+    const trailerStart = bytes.length - 4 - tLen;
+    const trailer = openEnvelope(bytes.subarray(trailerStart, bytes.length - 4), {
+      expectedType: EnvelopeType.PackTrailer,
+      key: keys.meta,
+      vaultId,
+      name: pk.pack.key,
+    });
+    const locs = decodeBody(trailer, "pack trailer").chunks as [
+      Uint8Array,
+      number,
+      number,
+      number,
+    ][];
+    expect(locs.map(([id]) => hex(id))).toEqual([
+      pk.pack.chunkIds.hello,
+      pk.pack.chunkIds.big,
+      pk.pack.chunkIds.tree,
+    ]);
+    for (const [id, type, offset, length] of locs) {
+      const payload = openEnvelope(bytes.subarray(offset, offset + length), {
+        expectedType: type as EnvelopeType,
+        key: type === EnvelopeType.DataChunk ? keys.data : keys.meta,
+        vaultId,
+        name: chunkBindingName(id),
+        chunkIdKey: keys.chunkId,
+      });
+      expect(hex(chunkId(keys.chunkId, type, payload))).toBe(hex(id));
+    }
+  });
+
+  it("opens the index and snapshot", () => {
+    expect(
+      hex(
+        openEnvelope(Buffer.from(pk.index.envelope, "hex"), {
+          expectedType: EnvelopeType.Index,
+          key: keys.meta,
+          vaultId,
+          name: pk.index.key,
+        }),
+      ),
+    ).toBe(pk.index.payload);
+    expect(
+      hex(
+        openEnvelope(Buffer.from(pk.snapshot.envelope, "hex"), {
+          expectedType: EnvelopeType.Snapshot,
+          key: keys.meta,
+          vaultId,
+          name: pk.snapshot.key,
+        }),
+      ),
+    ).toBe(pk.snapshot.payload);
+  });
+});

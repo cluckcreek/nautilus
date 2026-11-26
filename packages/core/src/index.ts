@@ -1,0 +1,88 @@
+/**
+ * @nautilus/core — the Nautilus storage engine.
+ *
+ * The format this package implements is specified in docs/format/v1.md. That document is
+ * normative; this code follows it.
+ */
+export const FORMAT_VERSION = 1 as const;
+
+export * from "./errors.js";
+
+export { SecretKey, randomBytes, wipe } from "./crypto/secret.js";
+export {
+  deriveSubkeys,
+  disposeSubkeys,
+  recoveryKek,
+  hkdfSha256,
+  SUBKEY_INFO,
+  type Subkeys,
+} from "./crypto/hkdf.js";
+export { chunkId, blake2b256 } from "./crypto/hash.js";
+export {
+  argon2id,
+  calibrateArgon2,
+  checkArgon2Params,
+  normalizePassphrase,
+  ARGON2_BOUNDS,
+  ARGON2_DEFAULTS,
+  ARGON2_TEST_PARAMS,
+  type Argon2Params,
+  type CalibrateOptions,
+} from "./crypto/kdf.js";
+export { recoveryKeyToWords, wordsToRecoveryKey } from "./crypto/recovery.js";
+
+export { cborDecode, cborEncode, decodeBody, type CborMap } from "./format/cbor.js";
+export { fromB64u, toB64u, fromHex, toHex } from "./format/encoding.js";
+export {
+  EnvelopeType,
+  ENVELOPE_VERSION,
+  MAX_PAYLOAD,
+  MIN_ENVELOPE,
+  openEnvelope,
+  sealEnvelope,
+  type OpenOptions,
+  type SealOptions,
+} from "./format/envelope.js";
+export * from "./format/names.js";
+export {
+  VaultDocument,
+  parsePassphraseKdf,
+  SUPPORTED_FEATURES,
+  type KeySlotJson,
+} from "./format/vault-document.js";
+export {
+  emptyVaultBody,
+  encodeVaultBody,
+  parseVaultBody,
+  type DeviceRecord,
+  type FileRequestRecord,
+  type VaultBody,
+} from "./format/vault-body.js";
+
+export {
+  createVault,
+  openVault,
+  LockedVault,
+  UnlockedVault,
+  type CreateVaultOptions,
+  type CreatedVault,
+} from "./vault/vault.js";
+
+export type {
+  ObjectStore,
+  ObjectInfo,
+  StoredObject,
+  PutOptions,
+  ListOptions,
+} from "./store/object-store.js";
+export { MemoryStore } from "./store/memory-store.js";
+export { S3Store, type S3StoreOptions, type AwsCredentials } from "./store/s3-store.js";
+export { putImmutable } from "./store/immutable.js";
+export { sha256Base64 } from "./store/checksum.js";
+
+export {
+  MemorySecretStore,
+  SecretNames,
+  type SecretName,
+  type SecretStore,
+} from "./secrets/secret-store.js";

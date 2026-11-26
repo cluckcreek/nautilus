@@ -1,0 +1,89 @@
+{
+  "description": "Format v1 primitives. All byte strings are hex.",
+  "subkeys": {
+    "vk": "f469f6fcc94320e9c883e10f7dc12aae465aa4f2413934be4785e3726990c122",
+    "info": {
+      "data": "nautilus/v1/data",
+      "chunkId": "nautilus/v1/chunk-id",
+      "meta": "nautilus/v1/meta",
+      "localDb": "nautilus/v1/local-db"
+    },
+    "data": "7b2d5c2c398f9fdf9ea87ccf2f77963e5a01b62ee45f9e59bc5f0d761b0f03ae",
+    "chunkId": "066ebf0331b9c9165b61edbaccf9229b438d12ead48a54e65e01670f7f85aeee",
+    "meta": "54c3a5680438b0073431b0d6a984258aa19464d847504c70aec23f08f921d211",
+    "localDb": "f6e75078e2638f18100e8834442977d99234e18c8867c80ba49ac7f7b2b0bc44"
+  },
+  "recovery": {
+    "entropy": "66d1f2e8c75f04d397ff8af9ae5d06dc9e2e0ee8efa96736d11cee333bc715fe",
+    "words": "grocery moon riot modify utility hawk garment vanish whale indicate double rice title alter photo vivid grunt repair elbow symbol crisp toe fitness section",
+    "recoveryKek": "ccdb0d71dd76404d6eccb6fa270b9ab49e94db2ca84583d8a81198820c34f7a9",
+    "acceptedInputs": [
+      {
+        "input": "grocery moon riot modify utility hawk garment vanish whale indicate double rice title alter photo vivid grunt repair elbow symbol crisp toe fitness section",
+        "entropy": "66d1f2e8c75f04d397ff8af9ae5d06dc9e2e0ee8efa96736d11cee333bc715fe"
+      },
+      {
+        "input": "GROC  \tMOON  \tRIOT  \tMODI  \tUTIL  \tHAWK  \tGARM  \tVANI  \tWHAL  \tINDI  \tDOUB  \tRICE  \tTITL  \tALTE  \tPHOT  \tVIVI  \tGRUN  \tREPA  \tELBO  \tSYMB  \tCRIS  \tTOE  \tFITN  \tSECT",
+        "entropy": "66d1f2e8c75f04d397ff8af9ae5d06dc9e2e0ee8efa96736d11cee333bc715fe",
+        "note": "4-letter uppercase prefixes, mixed whitespace"
+      }
+    ],
+    "rejectedInputs": [
+      {
+        "input": "grocery moon riot modify utility hawk garment vanish whale indicate double rice title alter photo vivid grunt repair elbow symbol crisp toe fitness security",
+        "reason": "checksum"
+      },
+      {
+        "input": "grocery moon riot modify utility hawk garment vanish whale indicate double rice title alter photo vivid grunt repair elbow symbol crisp toe fitness",
+        "reason": "word count"
+      },
+      {
+        "input": "grocery moon riot modify utility hawk garment vanish whale indicate double rice title alter photo vivid grunt repair elbow symbol crisp toe fitness nautilus",
+        "reason": "unknown word"
+      }
+    ]
+  },
+  "argon2id": [
+    {
+      "label": "ascii",
+      "passphraseUtf8": "636f727265637420686f727365206261747465727920737461706c65",
+      "normalizedUtf8": "636f727265637420686f727365206261747465727920737461706c65",
+      "salt": "2c769bfebde7697f29074db9d11576f1",
+      "opslimit": 2,
+      "memlimit": 67108864,
+      "kek": "746e78e1a4023af3eeec4c6e6fc48c0e439cb8152f752908a93ede5222262ec0"
+    },
+    {
+      "label": "nfc",
+      "passphraseUtf8": "c39c6ec3af63c3b664c3a92070c3a4737370687261736520efbc92",
+      "normalizedUtf8": "c39c6ec3af63c3b664c3a92070c3a473737068726173652032",
+      "salt": "2c769bfebde7697f29074db9d11576f1",
+      "opslimit": 2,
+      "memlimit": 67108864,
+      "kek": "061341bd48ec93b1b2de2e5aa195a97cf7283591d56b0c7e93f7c35218d50ecc"
+    },
+    {
+      "label": "nfd",
+      "passphraseUtf8": "55cc886e69cc88636fcc886465cc81207061cc88737370687261736520efbc92",
+      "normalizedUtf8": "c39c6ec3af63c3b664c3a92070c3a473737068726173652032",
+      "salt": "2c769bfebde7697f29074db9d11576f1",
+      "opslimit": 2,
+      "memlimit": 67108864,
+      "kek": "061341bd48ec93b1b2de2e5aa195a97cf7283591d56b0c7e93f7c35218d50ecc"
+    }
+  ],
+  "chunkIds": [
+    {
+      "key": "066ebf0331b9c9165b61edbaccf9229b438d12ead48a54e65e01670f7f85aeee",
+      "type": 16,
+      "payload": "48656c6c6f2c204e617574696c7573210a",
+      "id": "945bbf9b3b1a5553f9be784d33b49faf2445e62e5327d48998727d4b3ddb457c"
+    },
+    {
+      "key": "066ebf0331b9c9165b61edbaccf9229b438d12ead48a54e65e01670f7f85aeee",
+      "type": 17,
+      "payload": "a261760167656e747269657380",
+      "id": "ab40b61cbdf89d22b15c4a1b5466b3d0e13ebc9bc7f8e9ef2c14888ba565ed2f"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@nautilus/format-vectors",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Generates and verifies the format v1 test vectors in docs/format/test-vectors. Written against the spec using libsodium directly, not @nautilus/core.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "generate": "tsx src/generate.ts",
+    "verify": "tsx src/verify.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@scure/bip39": "^1",
+    "cborg": "^4",
+    "sodium-native": "^4",
+    "zstd-napi": "^0.0.13"
+  },
+  "devDependencies": {
+    "@nautilus/core": "workspace:^",
+    "@types/sodium-native": "^2.3.9"
+  }
+}

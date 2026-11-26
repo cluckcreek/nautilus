@@ -1,0 +1,31 @@
+{
+  "name": "nautilus",
+  "private": true,
+  "description": "Encrypted backup, sync, sharing and search into your own AWS account.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b && tsc -p tools/format-vectors",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "vectors": "pnpm --filter @nautilus/format-vectors generate",
+    "vectors:verify": "pnpm --filter @nautilus/format-vectors verify"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9",
+    "@types/node": "^22",
+    "eslint": "^9",
+    "prettier": "^3",
+    "tsx": "^4",
+    "typescript": "^5.6",
+    "typescript-eslint": "^8",
+    "vitest": "^3"
+  }
+}

@@ -1,0 +1,70 @@
+import sodium from "sodium-native";
+import { NautilusError } from "../errors.js";
+
+/**
+ * Key material in libsodium secure memory (guarded pages, excluded from core dumps where the
+ * OS allows). Call `dispose()` when done: it zeroes the bytes. Keys live only in the Node
+ * process that runs the engine and must never be sent to a renderer.
+ */
+export class SecretKey {
+  #buf: Buffer | null;
+
+  private constructor(buf: Buffer) {
+    this.#buf = buf;
+  }
+
+  /** Fresh random key. */
+  static random(length = 32): SecretKey {
+    const buf = sodium.sodium_malloc(length);
+    sodium.randombytes_buf(buf);
+    return new SecretKey(buf);
+  }
+
+  /** Copy `bytes` into secure memory. The caller should zero its own copy afterwards. */
+  static from(bytes: Uint8Array): SecretKey {
+    const buf = sodium.sodium_malloc(bytes.length);
+    buf.set(bytes);
+    return new SecretKey(buf);
+  }
+
+  /** Copy `bytes` into secure memory, then zero `bytes`. */
+  static take(bytes: Buffer): SecretKey {
+    const key = SecretKey.from(bytes);
+    sodium.sodium_memzero(bytes);
+    return key;
+  }
+
+  get bytes(): Buffer {
+    if (!this.#buf) throw new NautilusError("key used after dispose");
+    return this.#buf;
+  }
+
+  get length(): number {
+    return this.bytes.length;
+  }
+
+  get disposed(): boolean {
+    return this.#buf === null;
+  }
+
+  equals(other: SecretKey): boolean {
+    return this.length === other.length && sodium.sodium_memcmp(this.bytes, other.bytes);
+  }
+
+  dispose(): void {
+    if (this.#buf) {
+      sodium.sodium_memzero(this.#buf);
+      this.#buf = null;
+    }
+  }
+}
+
+export function randomBytes(length: number): Buffer {
+  const buf = Buffer.alloc(length);
+  sodium.randombytes_buf(buf);
+  return buf;
+}
+
+export function wipe(buf: Buffer): void {
+  sodium.sodium_memzero(buf);
+}
