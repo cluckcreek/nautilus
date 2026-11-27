@@ -10,12 +10,13 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b && tsc -p tools/format-vectors && tsc -p packages/core/test",
+    "typecheck": "tsc -b && tsc -p tools/format-vectors && tsc -p packages/core/test && tsc -p packages/testkit/test",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
     "fuzz": "pnpm --filter @nautilus/core fuzz",
+    "crash": "pnpm --filter @nautilus/testkit crash",
     "vectors": "pnpm --filter @nautilus/format-vectors generate",
     "vectors:verify": "pnpm --filter @nautilus/format-vectors verify"
   },

@@ -2,7 +2,7 @@
   "name": "@nautilus/testkit",
   "version": "0.0.0",
   "private": true,
-  "description": "Test helpers for Nautilus: fault-injecting object store, crash harness, MinIO helpers.",
+  "description": "Test helpers for Nautilus: fault-injecting object store and crash harness.",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -12,6 +12,10 @@
     }
   },
   "scripts": {
-    "build": "tsc -b"
+    "build": "tsc -b",
+    "crash": "tsc -b && node dist/cli.js"
+  },
+  "dependencies": {
+    "@nautilus/core": "workspace:*"
   }
 }

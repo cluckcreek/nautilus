@@ -51,6 +51,23 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD/packages/core" \
 
 `pnpm fuzz:seeds` (in `packages/core`) regenerates the seed corpus after a format change.
 
+### Crash testing
+
+`packages/testkit` injects faults into the object store and checks that `vault.json` survives
+them: it must stay either the old or the new state, unlock with every secret that should
+unlock it, and never lose an update or apply one twice. Faults include crashes before and
+after a write lands, network errors, conflicts reported for writes that landed (what an SDK
+retry looks like after a lost response), truncated reads, and delays.
+
+```sh
+pnpm crash --seeds 1000 --from 1      # every scenario, clients as concurrent tasks
+pnpm crash --seeds 50 --mode process  # each client its own process, killed with SIGKILL
+pnpm crash --seed 42 --scenario concurrent-writers   # replay one failing seed
+```
+
+Without `--from`, seeds start at a random value, which is printed. `pnpm test` runs a fixed
+set of seeds (`NAUTILUS_CRASH_SEEDS`, `NAUTILUS_CRASH_PROCESS_SEEDS`).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

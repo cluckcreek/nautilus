@@ -128,13 +128,17 @@ export async function createVault(o: CreateVaultOptions): Promise<CreatedVault> 
       keySlots: [pass, recSlot],
       body: sealBody(keys, vaultId, emptyVaultBody()),
     });
+    const bytes = doc.serialize();
     let etag: string;
     try {
-      ({ etag } = await o.store.putIfAbsent(VAULT_JSON_KEY, doc.serialize(), JSON_TYPE));
+      ({ etag } = await o.store.putIfAbsent(VAULT_JSON_KEY, bytes, JSON_TYPE));
     } catch (e) {
-      if (e instanceof ConflictError)
+      if (!(e instanceof ConflictError)) throw e;
+      // A lost response looks like a conflict when the SDK retries: was the vault ours?
+      const mine = await ownWrite(o.store, bytes);
+      if (mine === undefined)
         throw new VaultExistsError("a vault already exists in this bucket", { cause: e });
-      throw e;
+      etag = mine;
     }
     return {
       vault: new UnlockedVault(o.store, doc, etag, vk, keys, emptyVaultBody()),
@@ -147,6 +151,17 @@ export async function createVault(o: CreateVaultOptions): Promise<CreatedVault> 
   } finally {
     recovery.dispose();
   }
+}
+
+/**
+ * After a conditional write of vault.json reports a conflict: the current ETag if vault.json
+ * holds exactly `bytes`, i.e. our write landed and only its response was lost (an SDK retry
+ * then fails its own condition). Every write we make contains fresh random bytes (a vault ID,
+ * salt or nonce), so no other writer produces the same document. Undefined otherwise.
+ */
+async function ownWrite(store: ObjectStore, bytes: Buffer): Promise<string | undefined> {
+  const latest = await store.get(VAULT_JSON_KEY);
+  return latest.body.equals(bytes) ? latest.etag : undefined;
 }
 
 /** Reads vault.json. Nothing is decrypted until one of the unlock methods is called. */
@@ -300,7 +315,13 @@ export class UnlockedVault {
     await this.#update((doc) => doc.withSlotsReplaced("passphrase", slot));
   }
 
-  /** Applies `mutate` to the vault body and writes it back, re-applying after lost races. */
+  /**
+   * Applies `mutate` to the vault body and writes it back. If another device wrote first,
+   * `mutate` runs again on the newer body, so it must be idempotent: written as "make it so"
+   * (add the device unless present) rather than "do it again" (append), since in rare cases
+   * (our write lands, its response is lost, and another device writes before we re-read) the
+   * newer body already contains our change.
+   */
   async updateBody(mutate: (body: VaultBody) => VaultBody | void): Promise<void> {
     await this.#update((doc) => {
       const body = openBody(this.keys, doc);
@@ -316,16 +337,25 @@ export class UnlockedVault {
       // Never write our key material into a document for some other vault key.
       openBody(this.keys, current);
       const next = apply(current);
-      try {
-        ({ etag } = await this.store.putIfMatch(VAULT_JSON_KEY, next.serialize(), etag, JSON_TYPE));
+      const bytes = next.serialize();
+      const commit = (newEtag: string) => {
         this.#doc = next;
-        this.#etag = etag;
+        this.#etag = newEtag;
         this.#body = openBody(this.keys, next);
+      };
+      try {
+        commit((await this.store.putIfMatch(VAULT_JSON_KEY, bytes, etag, JSON_TYPE)).etag);
         return;
       } catch (e) {
-        if (!(e instanceof ConflictError) || attempt >= MAX_UPDATE_ATTEMPTS) throw e;
+        if (!(e instanceof ConflictError)) throw e;
+        if (attempt >= MAX_UPDATE_ATTEMPTS) {
+          const mine = await ownWrite(this.store, bytes);
+          if (mine === undefined) throw e;
+          return commit(mine);
+        }
       }
       const latest = await this.store.get(VAULT_JSON_KEY);
+      if (latest.body.equals(bytes)) return commit(latest.etag); // ours landed; response lost
       current = VaultDocument.parse(latest.body);
       etag = latest.etag;
       if (!current.vaultId.equals(this.vaultId))

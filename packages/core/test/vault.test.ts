@@ -7,6 +7,7 @@ import {
   openVault,
   VAULT_JSON_KEY,
   type ObjectStore,
+  type PutOptions,
 } from "../src/index.js";
 import { errorName, hex, type Json } from "./helpers.js";
 
@@ -184,5 +185,59 @@ describe("lock", () => {
     expect(vault.locked).toBe(true);
     expect(await errorName(() => vault.keys)).toBe("AuthError");
     expect(await errorName(() => vault.updateBody(() => {}))).toBe("AuthError");
+  });
+});
+
+/**
+ * A store that applies the next `n` conditional writes but reports each as a conflict, as an
+ * SDK retry does when the first attempt's response was lost.
+ */
+function losingResponses(inner: MemoryStore, n: number): ObjectStore & { lost: number } {
+  const s = {
+    lost: 0,
+    get: (k: string) => inner.get(k),
+    head: (k: string) => inner.head(k),
+    list: (p: string, o?: { startAfter?: string }) => inner.list(p, o),
+    delete: (k: string) => inner.delete(k),
+    putIfAbsent: (k: string, b: Uint8Array, o?: PutOptions) =>
+      lose(() => inner.putIfAbsent(k, b, o)),
+    putIfMatch: (k: string, b: Uint8Array, e: string, o?: PutOptions) =>
+      lose(() => inner.putIfMatch(k, b, e, o)),
+  };
+  async function lose(write: () => Promise<{ etag: string }>) {
+    const r = await write();
+    if (s.lost >= n) return r;
+    s.lost++;
+    throw new ConflictError("precondition failed (retry of a request that already landed)");
+  }
+  return s;
+}
+
+describe("lost responses", () => {
+  it("createVault recognises its own vault rather than reporting VaultExistsError", async () => {
+    const inner = new MemoryStore();
+    const store = losingResponses(inner, 1);
+    const { vault, recoveryWords } = await createVault({ store, passphrase: PASS, kdf });
+    expect(store.lost).toBe(1);
+    expect(vault.etag).toBe((await inner.get(VAULT_JSON_KEY)).etag);
+    vault.lock();
+    (await (await openVault(inner)).unlockWithRecoveryWords(recoveryWords)).lock();
+  });
+
+  it("updateBody applies its change once, even when every attempt's response is lost", async () => {
+    const inner = new MemoryStore();
+    const { vault } = await newVault(inner);
+    const device = { id: Buffer.alloc(16, 7), name: "d", pub: Buffer.alloc(32, 7), added: 1 };
+    vault.lock();
+    const v = await (await openVault(losingResponses(inner, 10))).unlockWithPassphrase(PASS);
+    // A deliberately non-idempotent mutation: appending twice would duplicate the device.
+    await v.updateBody((b) => {
+      b.devices.push(device);
+    });
+    expect(v.body.devices).toHaveLength(1);
+    const fresh = await (await openVault(inner)).unlockWithPassphrase(PASS);
+    expect(fresh.body.devices).toHaveLength(1);
+    // The vault's ETag is current, so the next update needs no retry.
+    await fresh.updateBody(() => {});
   });
 });
