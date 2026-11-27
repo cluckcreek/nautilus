@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   cborDecode,
   cborEncode,
+  emptyVaultBody,
   encodeVaultBody,
   FormatError,
   fromB64u,
@@ -62,6 +63,7 @@ const extra = fc.dictionary(
         "v",
         "devices",
         "fileRequests",
+        "recoveryConfirmed",
       ].includes(k),
   ),
   cborValue,
@@ -90,8 +92,22 @@ const fileRequest = fc
   )
   .map(([r, x]) => ({ ...x, ...r }));
 const body: fc.Arbitrary<VaultBody> = fc
-  .tuple(fc.array(device, { maxLength: 4 }), fc.array(fileRequest, { maxLength: 3 }), extra)
-  .map(([devices, fileRequests, x]) => ({ ...x, v: 1, devices, fileRequests }) as VaultBody);
+  .tuple(
+    fc.array(device, { maxLength: 4 }),
+    fc.array(fileRequest, { maxLength: 3 }),
+    fc.option(fc.string(), { nil: undefined }),
+    extra,
+  )
+  .map(
+    ([devices, fileRequests, recoveryConfirmed, x]) =>
+      ({
+        ...x,
+        v: 1,
+        devices,
+        fileRequests,
+        ...(recoveryConfirmed === undefined ? {} : { recoveryConfirmed }),
+      }) as VaultBody,
+  );
 
 const b64u = (n: number) => bytes(n).map(toB64u);
 const slotType = fc.constantFrom("passphrase", "recovery", "member-x25519", "future-kind");
@@ -198,6 +214,13 @@ describe("vault body properties", () => {
         expect(vaultBody(enc)).toBe(true);
       }),
     );
+  });
+
+  it("recoveryConfirmed, when present, must be a text string (spec §7.3)", () => {
+    for (const bad of [1, true, null, new Uint8Array(8), ["id"]]) {
+      const enc = encodeVaultBody({ ...emptyVaultBody(), recoveryConfirmed: bad as never });
+      expect(() => parseVaultBody(enc)).toThrow(FormatError);
+    }
   });
 
   it("arbitrary CBOR values give typed errors only", () => {

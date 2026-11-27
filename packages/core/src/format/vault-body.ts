@@ -24,6 +24,8 @@ export interface VaultBody extends CborMap {
   v: 1;
   devices: DeviceRecord[];
   fileRequests: FileRequestRecord[];
+  /** The id of the recovery slot whose words the user confirmed (spec §7.3). */
+  recoveryConfirmed?: string;
 }
 
 export const emptyVaultBody = (): VaultBody => ({ v: 1, devices: [], fileRequests: [] });
@@ -49,6 +51,7 @@ export function parseVaultBody(payload: Uint8Array): VaultBody {
     tstr(r, "folder");
     return r as FileRequestRecord;
   });
+  if (m.recoveryConfirmed !== undefined) tstr(m, "recoveryConfirmed");
   return { ...m, v: 1, devices, fileRequests };
 }
 

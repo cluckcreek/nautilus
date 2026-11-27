@@ -1,0 +1,187 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nautilus vault storage (template v1). Creates a private, encrypted S3 bucket for one Nautilus
+  vault, and an IAM group whose members can read and write that bucket and nothing else. Each
+  device gets its own IAM user in the group, so revoking a device means deleting its user.
+
+Metadata:
+  Nautilus:
+    TemplateVersion: 1
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: First device }
+        Parameters: [FirstDeviceName]
+    ParameterLabels:
+      FirstDeviceName:
+        default: Name for this computer's IAM user
+
+Parameters:
+  FirstDeviceName:
+    Type: String
+    Default: device-1
+    AllowedPattern: "[A-Za-z0-9+=,.@_-]{1,32}"
+    ConstraintDescription: 1-32 letters, digits or + = , . @ _ -
+    Description: >-
+      The IAM user for the computer you are setting up now. Its full name will be
+      nautilus-<id>-<this value>.
+
+Resources:
+  # Data lives here. Retained when the stack is deleted, so deleting the stack can never delete
+  # backups; delete the bucket yourself once you no longer need the vault.
+  VaultBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub
+        - nautilus-${Id}
+        - Id: !Select [4, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: nautilus:template-version
+          Value: "1"
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: >-
+              Access logging needs a second bucket and adds cost; Nautilus keeps its own
+              encrypted audit log in the vault (design doc, Audit log).
+          - id: CKV_AWS_21
+            comment: >-
+              Versioning is deliberately off: without Object Lock a stolen key can delete old
+              versions anyway, and versions of rewritten packs would add silent cost.
+
+  VaultBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref VaultBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt VaultBucket.Arn
+              - !Sub "${VaultBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+          - Sid: DenyOldTls
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt VaultBucket.Arn
+              - !Sub "${VaultBucket.Arn}/*"
+            Condition:
+              NumericLessThan: { "s3:TlsVersion": "1.2" }
+          # Every object except vault.json is immutable (format spec section 13): it may only be
+          # created with If-None-Match, never overwritten.
+          - Sid: RequireCreateOnlyWrites
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:PutObject"
+            NotResource: !Sub "${VaultBucket.Arn}/vault.json"
+            Condition:
+              "Null": { "s3:if-none-match": "true" }
+          # vault.json is created with If-None-Match and updated with If-Match (section 7.4).
+          - Sid: RequireConditionalVaultJsonWrites
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:PutObject"
+            Resource: !Sub "${VaultBucket.Arn}/vault.json"
+            Condition:
+              "Null":
+                "s3:if-none-match": "true"
+                "s3:if-match": "true"
+          # vault.json holds the only wrapped copies of the vault key: deleting it loses every
+          # backup. Nautilus never deletes it, so nobody may, until this statement is removed.
+          - Sid: DenyVaultJsonDelete
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:DeleteObject"
+            Resource: !Sub "${VaultBucket.Arn}/vault.json"
+
+  # What a device may do: read, create and delete objects, and list the bucket. No rights over
+  # the bucket's configuration, policy or encryption, and nothing outside this bucket.
+  DevicePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${VaultBucket}-device"
+      Description: !Sub "Read and write access to the Nautilus vault bucket ${VaultBucket}."
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListVault
+            Effect: Allow
+            Action: "s3:ListBucket"
+            Resource: !GetAtt VaultBucket.Arn
+          - Sid: ReadWriteVaultObjects
+            Effect: Allow
+            Action:
+              - "s3:GetObject"
+              - "s3:GetObjectAttributes"
+              - "s3:PutObject"
+              - "s3:DeleteObject"
+              - "s3:AbortMultipartUpload"
+            Resource: !Sub "${VaultBucket.Arn}/*"
+
+  DevicesGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${VaultBucket}-devices"
+      ManagedPolicyArns:
+        - !Ref DevicePolicy
+
+  # The first device. More devices are added as further users in DevicesGroup (the app shows
+  # the steps). Its access key is created in the IAM console, not here, so the secret never
+  # appears in the stack's outputs or CloudFormation's records.
+  FirstDeviceUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${VaultBucket}-${FirstDeviceName}"
+      Groups:
+        - !Ref DevicesGroup
+      Tags:
+        - Key: nautilus:device
+          Value: !Ref FirstDeviceName
+
+Outputs:
+  BucketName:
+    Description: The vault bucket. Nautilus asks for this.
+    Value: !Ref VaultBucket
+  Region:
+    Description: The bucket's region. Nautilus asks for this.
+    Value: !Ref AWS::Region
+  DevicesGroup:
+    Description: Add a new IAM user to this group for each further device.
+    Value: !Ref DevicesGroup
+  DevicePolicyArn:
+    Description: The policy every device user gets through the group.
+    Value: !Ref DevicePolicy
+  FirstDeviceUser:
+    Description: The IAM user for this computer. Create its access key next.
+    Value: !Ref FirstDeviceUser
+  CreateAccessKeyUrl:
+    Description: Opens the first device user's security credentials, where you create its key.
+    Value: !Sub "https://console.aws.amazon.com/iam/home#/users/details/${FirstDeviceUser}?section=security_credentials"

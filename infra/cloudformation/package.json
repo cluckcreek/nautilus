@@ -1,0 +1,21 @@
+{
+  "name": "@nautilus/infra",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The CloudFormation template users deploy for a Nautilus vault, and its tests.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "lint": "sh lint.sh",
+    "test": "vitest run",
+    "test:deploy": "NAUTILUS_DEPLOY_TEST=1 vitest run test/deploy.test.ts"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cloudformation": "^3",
+    "@aws-sdk/client-iam": "^3",
+    "@aws-sdk/client-s3": "^3",
+    "@aws-sdk/client-sts": "^3",
+    "@nautilus/core": "workspace:*",
+    "yaml": "^2"
+  }
+}

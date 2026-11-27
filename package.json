@@ -10,13 +10,14 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b && tsc -p tools/format-vectors && tsc -p packages/core/test && tsc -p packages/testkit/test",
+    "typecheck": "tsc -b && tsc -p tools/format-vectors && tsc -p packages/core/test && tsc -p packages/testkit/test && tsc -p infra/cloudformation",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
     "fuzz": "pnpm --filter @nautilus/core fuzz",
     "crash": "pnpm --filter @nautilus/testkit crash",
+    "cfn:lint": "sh infra/cloudformation/lint.sh",
     "vectors": "pnpm --filter @nautilus/format-vectors generate",
     "vectors:verify": "pnpm --filter @nautilus/format-vectors verify"
   },

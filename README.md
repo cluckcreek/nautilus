@@ -15,6 +15,7 @@ and sees none of your data.
 | `packages/core`             | `@nautilus/core`, the storage engine (plain Node, no Electron)         |
 | `packages/testkit`          | Fault-injecting store and crash-injection harness                      |
 | `tools/format-vectors`      | Generates the test vectors and verifies them, using libsodium directly |
+| `infra/cloudformation`      | The CloudFormation template users deploy, and its tests                |
 
 ## Development
 
@@ -27,6 +28,7 @@ pnpm typecheck
 pnpm lint
 pnpm vectors       # regenerate docs/format/test-vectors (output is deterministic)
 pnpm vectors:verify
+pnpm cfn:lint      # cfn-lint and checkov on the CloudFormation template
 ```
 
 ### Fuzzing
