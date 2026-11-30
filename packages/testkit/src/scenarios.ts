@@ -249,6 +249,53 @@ export const scenarios: Record<string, Scenario> = {
     },
   },
 
+  "replace-recovery": {
+    name: "replace-recovery",
+    description: "One device replaces the recovery key, while another adds a device.",
+    clients: 2,
+    setup: baseVault,
+    async run({ store, ctx, client, report }) {
+      if (client === 1) return addDevice(store, ctx.pass as string, deviceFor(client));
+      const v = await (await openVault(store)).unlockWithPassphrase(ctx.pass as string);
+      try {
+        const pending = v.newRecoveryKey();
+        report({ newWords: pending.words });
+        await pending.confirm(pending.words);
+      } finally {
+        v.lock();
+      }
+    },
+    async check(c) {
+      const o = outcomeOf(c, 0);
+      const newWords = o.reports.find((r) => r.newWords)?.newWords as string | undefined;
+      const { body } = await checkVault(c.store, [P1], undefined);
+      const locked = await openVault(c.store);
+      const opens = async (w: string | undefined) => {
+        if (!w) return false;
+        try {
+          (await locked.unlockWithRecoveryWords(w)).lock();
+          return true;
+        } catch (e) {
+          if (e instanceof AuthError) return false;
+          throw e;
+        }
+      };
+      const oldOpens = await opens(c.ctx.words as string);
+      const newOpens = await opens(newWords);
+      expect(oldOpens !== newOpens, `old words open: ${oldOpens}, new words open: ${newOpens}`);
+      if (o.status === "ok") expect(newOpens, "replacement reported done but the old key remains");
+      const v = await locked.unlockWithPassphrase(P1);
+      expect(
+        v.recoveryConfirmed === newOpens,
+        newOpens ? "the new recovery key isn't marked confirmed" : "the old key became confirmed",
+      );
+      v.lock();
+      const n = count(body, deviceFor(1));
+      expect(n <= 1, `the device was added ${n} times`);
+      if (outcomeOf(c, 1).status === "ok") expect(n === 1, "the device update was lost");
+    },
+  },
+
   "update-body": {
     name: "update-body",
     description: "One device appends itself to the device registry (non-idempotent mutation).",

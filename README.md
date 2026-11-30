@@ -14,12 +14,13 @@ and sees none of your data.
 | `docs/format/test-vectors/` | Machine-readable vectors for every construction in the spec            |
 | `packages/core`             | `@nautilus/core`, the storage engine (plain Node, no Electron)         |
 | `packages/testkit`          | Fault-injecting store and crash-injection harness                      |
+| `apps/desktop`              | The Electron app (see its README)                                      |
 | `tools/format-vectors`      | Generates the test vectors and verifies them, using libsodium directly |
 | `infra/cloudformation`      | The CloudFormation template users deploy, and its tests                |
 
 ## Development
 
-Requires Node 22 and pnpm 9 (`corepack enable`, or `corepack pnpm …`).
+Requires Node 22.12 or newer and pnpm 9 (`corepack enable`, or `corepack pnpm …`).
 
 ```sh
 pnpm install

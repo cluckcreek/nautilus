@@ -1,0 +1,267 @@
+:root {
+  --bg: #f7f7f5;
+  --surface: #ffffff;
+  --text: #1d1f21;
+  --muted: #5f6368;
+  --border: #d9d9d4;
+  --accent: #155e75;
+  --accent-text: #ffffff;
+  --error: #b3261e;
+  --ok: #1e7b34;
+  --warn-bg: #fff4e0;
+  --warn-border: #e8a33d;
+  --s0: #d9d9d4;
+  --s1: #b3261e;
+  --s2: #c77700;
+  --s3: #2e7d32;
+  --s4: #1b5e20;
+  color-scheme: light dark;
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18191b;
+    --surface: #222326;
+    --text: #e8e8e6;
+    --muted: #a0a3a8;
+    --border: #3a3c40;
+    --accent: #5fb3c9;
+    --accent-text: #0b1d22;
+    --error: #f2877f;
+    --ok: #7fcf8f;
+    --warn-bg: #3a2c12;
+    --warn-border: #a8741f;
+    --s0: #3a3c40;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.page {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 40px 24px 64px;
+}
+
+h1 {
+  font-size: 1.6rem;
+  margin: 0 0 8px;
+}
+
+.lead {
+  color: var(--muted);
+  margin: 0 0 24px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.mono {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.9em;
+  word-break: break-all;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+label.check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  font-weight: 400;
+}
+
+input,
+textarea {
+  font: inherit;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 400;
+}
+
+textarea {
+  resize: vertical;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button {
+  font: inherit;
+  padding: 8px 16px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button.link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  padding: 0;
+  align-self: flex-start;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.error {
+  color: var(--error);
+  margin: 0;
+}
+
+.ok {
+  color: var(--ok);
+}
+
+.steps {
+  padding-left: 20px;
+  margin: 0 0 28px;
+}
+
+.steps li {
+  margin-bottom: 16px;
+}
+
+.steps p {
+  margin: 6px 0 0;
+  color: var(--muted);
+}
+
+.meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.9rem;
+  color: var(--muted);
+  min-height: 1.5em;
+}
+
+.meter .bar {
+  flex: 0 0 160px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--s0);
+  overflow: hidden;
+}
+
+.meter .bar span {
+  display: block;
+  height: 100%;
+}
+
+.bar.s0 span,
+.bar.s1 span {
+  background: var(--s1);
+}
+.bar.s2 span {
+  background: var(--s2);
+}
+.bar.s3 span {
+  background: var(--s3);
+}
+.bar.s4 span {
+  background: var(--s4);
+}
+
+.words {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px 24px;
+  padding: 20px 20px 20px 48px;
+  margin: 0 0 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+.banner {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 24px;
+}
+
+.banner p {
+  margin: 0 0 10px;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 20px;
+  margin: 0 0 20px;
+}
+
+.facts dt {
+  font-weight: 600;
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.facts ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+@media (max-width: 520px) {
+  .words {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}

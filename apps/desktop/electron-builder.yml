@@ -1,0 +1,32 @@
+# Unsigned development builds for all three platforms. Signing, notarization and auto-update
+# arrive with the beta.
+appId: app.nautilus.desktop
+productName: Nautilus
+executableName: nautilus
+directories:
+  output: release
+files:
+  - out/**
+  - package.json
+extraResources:
+  - from: ../../infra/cloudformation/nautilus.yaml
+    to: nautilus.yaml
+asar: true
+# Hardening switches compiled into the Electron binary.
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  grantFileProtocolExtraPrivileges: false
+mac:
+  identity: null
+  target: [dmg]
+  category: public.app-category.utilities
+win:
+  target: [nsis]
+linux:
+  target: [AppImage]
+  category: Utility

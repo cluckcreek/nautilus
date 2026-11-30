@@ -102,6 +102,96 @@ function openBody(keys: Subkeys, doc: VaultDocument): VaultBody {
   );
 }
 
+function recoverySlot(vk: SecretKey, vaultId: Buffer, recovery: SecretKey, created: string) {
+  const rkek = recoveryKek(recovery);
+  try {
+    const id = toB64u(randomBytes(8));
+    const slot: KeySlotJson = {
+      id,
+      type: "recovery",
+      created,
+      wrappedKey: toB64u(wrap(vk, rkek, vaultId, id)),
+    };
+    return slot;
+  } finally {
+    rkek.dispose();
+  }
+}
+
+/** The id of the recovery slot in `doc` that `words` unwrap. AuthError if none does. */
+function recoverySlotFor(doc: VaultDocument, words: string): string {
+  const recovery = wordsToRecoveryKey(words);
+  try {
+    const kek = recoveryKek(recovery);
+    try {
+      for (const slot of doc.slotsOfType("recovery")) {
+        try {
+          openEnvelope(fromB64u(slot.wrappedKey), {
+            expectedType: EnvelopeType.KeySlot,
+            key: kek,
+            vaultId: doc.vaultId,
+            name: keySlotBindingName(slot.id),
+          }).fill(0);
+          return slot.id;
+        } catch (e) {
+          if (!(e instanceof AuthError)) throw e;
+        }
+      }
+    } finally {
+      kek.dispose();
+    }
+  } finally {
+    recovery.dispose();
+  }
+  throw new AuthError("those words are not this vault's recovery key");
+}
+
+/** True if the body names one of the document's recovery slots as confirmed (spec §7.3). */
+function isRecoveryConfirmed(doc: VaultDocument, body: VaultBody): boolean {
+  return doc.slotsOfType("recovery").some((s) => s.id === body.recoveryConfirmed);
+}
+
+/**
+ * A new recovery key, not yet in the vault (spec §7.2). Show `words`, have the user type them
+ * back, and pass what they typed to `confirm`, which writes the new slot. `discard` if the user
+ * gives up; the old recovery key stays in place.
+ */
+export class PendingRecoveryKey {
+  #key: SecretKey | null;
+  readonly words: string;
+
+  /** @internal Use UnlockedVault.newRecoveryKey. */
+  constructor(
+    key: SecretKey,
+    readonly confirm: (typed: string) => Promise<void>,
+  ) {
+    this.#key = key;
+    this.words = recoveryKeyToWords(key);
+  }
+
+  /** @internal */
+  matches(typed: string): boolean {
+    if (!this.#key) throw new AuthError("this recovery key was discarded");
+    const k = wordsToRecoveryKey(typed);
+    try {
+      return k.bytes.equals(this.#key.bytes);
+    } finally {
+      k.dispose();
+    }
+  }
+
+  /** @internal */
+  get key(): SecretKey {
+    if (!this.#key) throw new AuthError("this recovery key was discarded");
+    return this.#key;
+  }
+
+  discard(): void {
+    this.#key?.dispose();
+    this.#key = null;
+  }
+}
+
 /** Creates a new vault: random VK, a passphrase slot, a recovery slot and an empty body (spec §7). */
 export async function createVault(o: CreateVaultOptions): Promise<CreatedVault> {
   const now = o.now ?? (() => new Date());
@@ -112,15 +202,7 @@ export async function createVault(o: CreateVaultOptions): Promise<CreatedVault> 
   const keys = deriveSubkeys(vk);
   try {
     const pass = await passphraseSlot(vk, vaultId, o.passphrase, o.kdf ?? ARGON2_DEFAULTS, created);
-    const rkek = recoveryKek(recovery);
-    const recId = toB64u(randomBytes(8));
-    const recSlot: KeySlotJson = {
-      id: recId,
-      type: "recovery",
-      created,
-      wrappedKey: toB64u(wrap(vk, rkek, vaultId, recId)),
-    };
-    rkek.dispose();
+    const recSlot = recoverySlot(vk, vaultId, recovery, created);
     const recoveryWords = recoveryKeyToWords(recovery);
     const doc = VaultDocument.create({
       vaultId,
@@ -283,6 +365,55 @@ export class UnlockedVault {
   }
   get locked(): boolean {
     return this.#keys === null;
+  }
+
+  /**
+   * True once the user has confirmed the current recovery key (spec §7.3). Until then the app
+   * offers to confirm or replace it, and doesn't start backups.
+   */
+  get recoveryConfirmed(): boolean {
+    return isRecoveryConfirmed(this.#doc, this.#body);
+  }
+
+  /**
+   * Records that the user re-typed the recovery words: `typed` must unwrap one of the vault's
+   * recovery slots (AuthError otherwise, FormatError if it isn't a valid set of words).
+   */
+  async confirmRecovery(typed: string): Promise<void> {
+    const id = recoverySlotFor(this.#doc, typed);
+    await this.#update((doc) => {
+      if (!doc.slotsOfType("recovery").some((s) => s.id === id))
+        throw new AuthError("the recovery key was replaced on another device");
+      const body = openBody(this.keys, doc);
+      body.recoveryConfirmed = id;
+      return doc.withBody(sealBody(this.keys, doc.vaultId, body));
+    });
+  }
+
+  /**
+   * Starts replacing the recovery key (spec §7.2). Nothing is written until the returned key's
+   * `confirm` is called with the words typed back correctly; then the new slot replaces the
+   * old one, marked confirmed, in one write, and the old words stop opening this vault.json.
+   */
+  newRecoveryKey(opts: { now?: () => Date } = {}): PendingRecoveryKey {
+    const created = rfc3339((opts.now ?? (() => new Date()))());
+    const pending: PendingRecoveryKey = new PendingRecoveryKey(
+      SecretKey.random(32),
+      async (typed) => {
+        if (!pending.matches(typed)) throw new AuthError("the words typed don't match");
+        // Built once, so a retried write re-applies exactly the same slot (spec §7.4).
+        const slot = recoverySlot(this.#vaultKey(), this.vaultId, pending.key, created);
+        await this.#update((doc) => {
+          const body = openBody(this.keys, doc);
+          body.recoveryConfirmed = slot.id;
+          return doc
+            .withSlotsReplaced("recovery", slot)
+            .withBody(sealBody(this.keys, doc.vaultId, body));
+        });
+        pending.discard();
+      },
+    );
+    return pending;
   }
 
   /** The subkeys (spec §5.2). Throws once the vault is locked. */

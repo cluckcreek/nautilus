@@ -175,6 +175,77 @@ describe("changePassphrase", () => {
   });
 });
 
+describe("recovery key confirmation and replacement (spec §7.2, §7.3)", () => {
+  it("a new vault's recovery key is unconfirmed until the words are typed back", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    expect(vault.recoveryConfirmed).toBe(false);
+    await vault.confirmRecovery(recoveryWords.toUpperCase());
+    expect(vault.recoveryConfirmed).toBe(true);
+    const reopened = await (await openVault(store)).unlockWithPassphrase(PASS);
+    expect(reopened.recoveryConfirmed).toBe(true);
+    expect(reopened.body.recoveryConfirmed).toBe(readJson(store as MemoryStore).keySlots[1].id);
+  });
+
+  it("refuses to confirm the wrong words, and writes nothing", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    const before = (store as MemoryStore).peek(VAULT_JSON_KEY);
+    const other = (await newVault()).recoveryWords;
+    expect(await errorName(() => vault.confirmRecovery(other))).toBe("AuthError");
+    const words = recoveryWords.split(" ");
+    [words[0], words[1]] = [words[1]!, words[0]!];
+    expect(await errorName(() => vault.confirmRecovery(words.join(" ")))).toMatch(
+      /AuthError|FormatError/,
+    );
+    expect(await errorName(() => vault.confirmRecovery("not words"))).toBe("FormatError");
+    expect((store as MemoryStore).peek(VAULT_JSON_KEY)!.equals(before!)).toBe(true);
+    expect(vault.recoveryConfirmed).toBe(false);
+  });
+
+  it("replaces the recovery key only once the new words are typed back", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    const pending = vault.newRecoveryKey();
+    expect(pending.words).not.toBe(recoveryWords);
+    expect(await errorName(() => pending.confirm(recoveryWords))).toBe("AuthError");
+    // Nothing written yet: the old words still work.
+    await (await openVault(store)).unlockWithRecoveryWords(recoveryWords);
+
+    await pending.confirm(pending.words);
+    expect(vault.recoveryConfirmed).toBe(true);
+    const json = readJson(store as MemoryStore);
+    expect(json.keySlots.map((s: Json) => s.type)).toEqual(["passphrase", "recovery"]);
+    const locked = await openVault(store);
+    expect(await errorName(() => locked.unlockWithRecoveryWords(recoveryWords))).toBe("AuthError");
+    const r = await locked.unlockWithRecoveryWords(pending.words);
+    expect(r.keys.data.equals(vault.keys.data)).toBe(true);
+    expect(r.recoveryConfirmed).toBe(true);
+    await locked.unlockWithPassphrase(PASS);
+    expect(await errorName(() => pending.confirm(pending.words))).toBe("AuthError"); // spent
+  });
+
+  it("a discarded replacement changes nothing", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    await vault.confirmRecovery(recoveryWords);
+    const before = (store as MemoryStore).peek(VAULT_JSON_KEY)!;
+    const pending = vault.newRecoveryKey();
+    const words = pending.words;
+    pending.discard();
+    expect(await errorName(() => pending.confirm(words))).toBe("AuthError");
+    expect((store as MemoryStore).peek(VAULT_JSON_KEY)!.equals(before)).toBe(true);
+  });
+
+  it("a confirmation made before another device replaced the key doesn't carry over", async () => {
+    const { store, vault, recoveryWords } = await newVault();
+    const other = await (await openVault(store)).unlockWithPassphrase(PASS);
+    const pending = other.newRecoveryKey();
+    await pending.confirm(pending.words);
+    // This device still holds the old document; its confirmation of the old words must fail.
+    expect(await errorName(() => vault.confirmRecovery(recoveryWords))).toBe("AuthError");
+    const now = await (await openVault(store)).unlockWithPassphrase(PASS);
+    expect(now.recoveryConfirmed).toBe(true);
+    expect(now.body.recoveryConfirmed).toBe(readJson(store as MemoryStore).keySlots[1].id);
+  });
+});
+
 describe("lock", () => {
   it("frees the keys and makes the vault unusable", async () => {
     const { vault } = await newVault();

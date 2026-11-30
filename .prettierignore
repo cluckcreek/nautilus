@@ -3,3 +3,6 @@ node_modules
 pnpm-lock.yaml
 docs/format/test-vectors
 x.claude.json
+apps/desktop/out
+apps/desktop/release
+apps/desktop/test/.shots

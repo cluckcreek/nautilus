@@ -1,0 +1,350 @@
+/**
+ * Main process: windows, the OS keychain, settings, and the IPC router. It holds the AWS key
+ * (decrypted from the keychain only to hand to the core process) but never the vault key,
+ * which lives only in the core process.
+ */
+import { copyFile } from "node:fs/promises";
+import { join, normalize, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  net,
+  powerMonitor,
+  protocol,
+  session,
+  shell,
+  type IpcMainInvokeEvent,
+} from "electron";
+import {
+  devicePublicKey,
+  generateDeviceKeyPair,
+  SecretKey,
+  SecretNames,
+  type AwsCredentials,
+} from "@nautilus/core";
+import {
+  CHANNEL,
+  METHOD_NAMES,
+  methods,
+  type AppState,
+  type Method,
+  type Params,
+  type Result,
+  type Results,
+} from "../shared/api.js";
+import type { DeviceInfo, StorageConfig } from "../shared/core-protocol.js";
+import { ConfigFile } from "./config.js";
+import { CoreHost } from "./core-host.js";
+import { SafeStorageSecretStore } from "./secret-store.js";
+
+const here = fileURLToPath(new URL(".", import.meta.url));
+const dev = !app.isPackaged;
+/** Dev and test builds only. A packaged app never reads these. */
+const testEnv = {
+  userData: dev ? process.env.NAUTILUS_USER_DATA : undefined,
+  endpoint: dev ? process.env.NAUTILUS_TEST_S3_ENDPOINT : undefined,
+  fastKdf: dev && process.env.NAUTILUS_TEST_FAST_KDF === "1",
+};
+if (testEnv.userData) app.setPath("userData", testEnv.userData);
+
+// ---- security policy ----
+
+const SCHEME = "app";
+const ORIGIN = `${SCHEME}://bundle`;
+const devServer = dev ? process.env.ELECTRON_RENDERER_URL : undefined;
+const rendererDir = join(here, "../renderer");
+const templatePath = app.isPackaged
+  ? join(process.resourcesPath, "nautilus.yaml")
+  : join(app.getAppPath(), "../../infra/cloudformation/nautilus.yaml");
+
+const CSP = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "connect-src 'none'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+// Vite's dev server injects inline scripts and talks to the page over a websocket.
+const DEV_CSP = CSP.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")
+  .replace("style-src 'self'", "style-src 'self' 'unsafe-inline'")
+  .replace("connect-src 'none'", "connect-src ws://localhost:* http://localhost:*");
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: SCHEME, privileges: { standard: true, secure: true } },
+]);
+app.enableSandbox();
+
+/** True for the app's own pages: the bundled renderer, or the dev server in development. */
+function isAppUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  if (url.startsWith(`${ORIGIN}/`)) return true;
+  return !!devServer && (url === devServer || url.startsWith(devServer.replace(/\/?$/, "/")));
+}
+
+function serveRenderer(): void {
+  protocol.handle(SCHEME, async (req) => {
+    const url = new URL(req.url);
+    if (url.host !== "bundle") return new Response("not found", { status: 404 });
+    const file = normalize(join(rendererDir, decodeURIComponent(url.pathname)));
+    const rel = relative(rendererDir, file);
+    if (rel.startsWith("..") || rel.startsWith(sep))
+      return new Response("not found", { status: 404 });
+    const res = await net.fetch(
+      pathToFileURL(rel === "" ? join(rendererDir, "index.html") : file).toString(),
+    );
+    const headers = new Headers(res.headers);
+    headers.set("Content-Security-Policy", CSP);
+    headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(res.body, { status: res.status, headers });
+  });
+}
+
+function lockDownSessions(): void {
+  const s = session.defaultSession;
+  s.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  s.setPermissionCheckHandler(() => false);
+  if (devServer)
+    s.webRequest.onHeadersReceived({ urls: [`${devServer.replace(/\/?$/, "/")}*`] }, (d, cb) =>
+      cb({ responseHeaders: { ...d.responseHeaders, "Content-Security-Policy": [DEV_CSP] } }),
+    );
+  app.on("web-contents-created", (_e, contents) => {
+    contents.on("will-navigate", (e, url) => {
+      if (!isAppUrl(url)) e.preventDefault();
+    });
+    contents.on("will-redirect", (e, url) => {
+      if (!isAppUrl(url)) e.preventDefault();
+    });
+    contents.on("will-attach-webview", (e) => e.preventDefault());
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  });
+}
+
+// ---- state ----
+
+let secrets: SafeStorageSecretStore;
+let config: ConfigFile;
+let keychainProblem: string | null = null;
+const core = new CoreHost(join(here, "core.js"));
+let configured = false;
+let window: BrowserWindow | null = null;
+
+async function credentials(): Promise<AwsCredentials | null> {
+  const raw = await secrets.get(SecretNames.AwsCredentials);
+  if (!raw) return null;
+  return JSON.parse(Buffer.from(raw).toString("utf8")) as AwsCredentials;
+}
+
+function storageConfig(bucket: string, region: string, creds: AwsCredentials): StorageConfig {
+  return {
+    bucket,
+    region,
+    credentials: creds,
+    ...(testEnv.endpoint ? { endpoint: testEnv.endpoint } : {}),
+  };
+}
+
+/** This device's registry entry, creating its X25519 key pair on first use. */
+async function device(): Promise<DeviceInfo> {
+  const c = await config.load();
+  let raw = await secrets.get(SecretNames.DeviceKey);
+  if (!raw) {
+    const kp = generateDeviceKeyPair();
+    await secrets.set(SecretNames.DeviceKey, kp.priv.bytes);
+    kp.priv.dispose();
+    raw = await secrets.get(SecretNames.DeviceKey);
+  }
+  const priv = SecretKey.from(raw!);
+  Buffer.from(raw!.buffer, raw!.byteOffset, raw!.byteLength).fill(0);
+  try {
+    return { id: c.deviceId, name: c.deviceName, pub: devicePublicKey(priv).toString("hex") };
+  } finally {
+    priv.dispose();
+  }
+}
+
+async function state(): Promise<AppState> {
+  if (keychainProblem) return { stage: "no-keychain", message: keychainProblem };
+  const c = await config.load();
+  const creds = await credentials();
+  if (!c.storage || !creds) return { stage: "connect" };
+  const { bucket, region } = c.storage;
+  if (!configured) {
+    await core.call("configure", storageConfig(bucket, region, creds));
+    configured = true;
+  }
+  const vault = await core.call("status");
+  if (vault) return { stage: "unlocked", bucket, region, vault };
+  try {
+    return { stage: (await core.call("hasVault")) ? "unlock" : "create", bucket, region };
+  } catch (e) {
+    return { stage: "unreachable", bucket, region, message: (e as Error).message };
+  }
+}
+
+// ---- the bridge ----
+
+const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } = {
+  state,
+
+  async saveTemplate() {
+    const r = await dialog.showSaveDialog(window!, {
+      title: "Save the Nautilus CloudFormation template",
+      defaultPath: join(app.getPath("downloads"), "nautilus.yaml"),
+      filters: [{ name: "CloudFormation template", extensions: ["yaml"] }],
+    });
+    if (r.canceled || !r.filePath) return { saved: false };
+    await copyFile(templatePath, r.filePath);
+    return { saved: true };
+  },
+
+  async openConsole(region) {
+    // A fixed AWS page; the only parameter is a region the schema already checked.
+    await shell.openExternal(
+      `https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create`,
+    );
+  },
+
+  async connect(p) {
+    const creds = { accessKeyId: p.accessKeyId, secretAccessKey: p.secretAccessKey };
+    const sc = storageConfig(p.bucket, p.region, creds);
+    await core.call("probe", sc);
+    await secrets.set(SecretNames.AwsCredentials, Buffer.from(JSON.stringify(creds)));
+    await config.save({
+      ...(await config.load()),
+      storage: { bucket: p.bucket, region: p.region },
+    });
+    await core.call("configure", sc);
+    configured = true;
+    return state();
+  },
+
+  async disconnect() {
+    await core.call("configure", null);
+    configured = false;
+    await secrets.delete(SecretNames.AwsCredentials);
+    const { storage: _gone, ...rest } = await config.load();
+    void _gone;
+    await config.save(rest);
+    return state();
+  },
+
+  async createVault(passphrase) {
+    const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
+    return { recoveryWords: r.recoveryWords, state: await state() };
+  },
+
+  async confirmRecovery(words) {
+    await core.call("confirmRecovery", words);
+    return state();
+  },
+
+  async unlockWithPassphrase(passphrase) {
+    await core.call("unlockWithPassphrase", passphrase, await device());
+    return state();
+  },
+
+  async unlockWithRecoveryWords(words) {
+    await core.call("unlockWithRecoveryWords", words, await device());
+    return state();
+  },
+
+  newRecoveryKey: () => core.call("newRecoveryKey"),
+
+  async confirmNewRecoveryKey(words) {
+    await core.call("confirmNewRecoveryKey", words);
+    return state();
+  },
+
+  discardNewRecoveryKey: () => core.call("discardNewRecoveryKey"),
+
+  async lock() {
+    await core.call("lock");
+    return state();
+  },
+};
+
+async function route(
+  e: IpcMainInvokeEvent,
+  method: unknown,
+  args: unknown,
+): Promise<Result<unknown>> {
+  try {
+    if (!isAppUrl(e.senderFrame?.url)) throw new Error("call from an unknown page");
+    if (typeof method !== "string" || !(METHOD_NAMES as readonly string[]).includes(method))
+      throw new Error("unknown method");
+    const m = method as Method;
+    const parsed = methods[m].safeParse(args);
+    if (!parsed.success) throw new TypeError(`invalid arguments to ${m}`);
+    const h = handlers[m] as (...a: unknown[]) => Promise<unknown>;
+    return { ok: true, value: await h(...(parsed.data as unknown[])) };
+  } catch (err) {
+    const x = err instanceof Error ? err : new Error(String(err));
+    return { ok: false, error: { name: x.name, message: x.message } };
+  }
+}
+
+// ---- lifecycle ----
+
+function createWindow(): void {
+  window = new BrowserWindow({
+    width: 960,
+    height: 760,
+    minWidth: 640,
+    minHeight: 560,
+    show: false,
+    title: "Nautilus",
+    backgroundColor: "#f7f7f5",
+    webPreferences: {
+      preload: join(here, "../preload/index.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: false,
+      devTools: dev,
+    },
+  });
+  window.removeMenu();
+  window.once("ready-to-show", () => window?.show());
+  window.on("closed", () => (window = null));
+  void window.loadURL(devServer ?? `${ORIGIN}/index.html`);
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", () => {
+    if (window) {
+      if (window.isMinimized()) window.restore();
+      window.focus();
+    }
+  });
+
+  void app.whenReady().then(async () => {
+    const data = app.getPath("userData");
+    secrets = new SafeStorageSecretStore(join(data, "secrets"));
+    config = new ConfigFile(data);
+    keychainProblem = await SafeStorageSecretStore.problem();
+    serveRenderer();
+    lockDownSessions();
+    ipcMain.handle(CHANNEL, route);
+    // The vault locks when the screen does, or the computer sleeps.
+    for (const ev of ["lock-screen", "suspend"] as const)
+      powerMonitor.on(ev as "suspend", () => void core.call("lock").catch(() => {}));
+    createWindow();
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+
+  // Quitting ends the core process, and the vault key with it.
+  app.on("window-all-closed", () => app.quit());
+  app.on("will-quit", () => core.stop());
+}

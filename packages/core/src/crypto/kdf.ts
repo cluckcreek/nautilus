@@ -53,12 +53,13 @@ export async function argon2id(
 ): Promise<SecretKey> {
   checkArgon2Params(params);
   if (salt.length !== 16) throw new FormatError("Argon2id salt must be 16 bytes");
-  const out = sodium.sodium_malloc(32);
+  // The derivation writes straight into the key's own secure memory.
+  const key = SecretKey.random(32);
   const pw = normalizePassphrase(passphrase);
   try {
     await new Promise<void>((resolve, reject) => {
       sodium.crypto_pwhash_async(
-        out,
+        key.bytes,
         pw,
         Buffer.from(salt),
         params.opslimit,
@@ -67,11 +68,12 @@ export async function argon2id(
         (err) => (err ? reject(err) : resolve()),
       );
     });
+  } catch (e) {
+    key.dispose();
+    throw e;
   } finally {
     wipe(pw);
   }
-  const key = SecretKey.from(out);
-  wipe(out);
   return key;
 }
 

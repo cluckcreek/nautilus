@@ -1,0 +1,285 @@
+/**
+ * Drives the built app (out/) through Playwright: connect, create a vault, confirm the recovery
+ * words, lock, relaunch, unlock both ways, replace the recovery key; and checks the renderer is
+ * isolated. Needs a display, a Secret Service keyring and an S3 emulator, so it runs in a
+ * container: `pnpm --filter @nautilus/desktop test:e2e` (test/e2e.sh). Skipped otherwise.
+ */
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { CreateBucketCommand, S3Client } from "@aws-sdk/client-s3";
+import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import { afterEach, describe, expect, it } from "vitest";
+
+const enabled = process.env.NAUTILUS_E2E === "1";
+const endpoint = process.env.NAUTILUS_TEST_S3_ENDPOINT ?? "http://localhost:18333";
+const appDir = fileURLToPath(new URL("..", import.meta.url));
+const electronBin = join(appDir, "node_modules/electron/dist/electron");
+
+const PASS = "tidal anchor lantern quietly 47 orchards";
+const KEY = { id: "AKIATESTTESTTEST0001", secret: "test-secret-test-secret-0001" };
+
+let open: ElectronApplication[] = [];
+
+/** Set NAUTILUS_E2E_SHOTS to a directory to save a screenshot of each screen. */
+const shotDir = process.env.NAUTILUS_E2E_SHOTS;
+async function shot(page: Page, name: string) {
+  if (shotDir) await page.screenshot({ path: join(shotDir, `${name}.png`) });
+}
+
+async function launch(userData: string, extraArgs: string[] = []) {
+  const app = await _electron.launch({
+    executablePath: electronBin,
+    // The container has no user namespaces for Chromium's OS sandbox. The renderer's
+    // `sandbox: true` restrictions (no Node, isolated preload) still apply.
+    args: ["--no-sandbox", ...extraArgs, appDir],
+    env: {
+      ...process.env,
+      NAUTILUS_USER_DATA: userData,
+      NAUTILUS_TEST_S3_ENDPOINT: endpoint,
+      NAUTILUS_TEST_FAST_KDF: "1",
+    },
+  });
+  open.push(app);
+  const page = await app.firstWindow();
+  return { app, page };
+}
+
+async function close(app: ElectronApplication) {
+  await app.close();
+  open = open.filter((a) => a !== app);
+}
+
+async function newBucket(): Promise<string> {
+  const name = `e2e-${Math.random().toString(36).slice(2, 10)}`;
+  const s3 = new S3Client({
+    endpoint,
+    region: "us-east-1",
+    forcePathStyle: true,
+    credentials: { accessKeyId: "any", secretAccessKey: "any" },
+  });
+  await s3.send(new CreateBucketCommand({ Bucket: name }));
+  return name;
+}
+
+const heading = (page: Page) => page.locator("h1");
+
+async function connect(page: Page, bucket: string) {
+  await expect.poll(() => heading(page).textContent()).toBe("Connect your AWS account");
+  await page.getByLabel("Bucket name").fill(bucket);
+  await page.getByLabel("Access key ID").fill(KEY.id);
+  await page.getByLabel("Secret access key").fill(KEY.secret);
+  await page.getByRole("button", { name: "Test and connect" }).click();
+}
+
+async function createVault(page: Page): Promise<string> {
+  await expect.poll(() => heading(page).textContent()).toBe("Create your vault");
+  const create = page.getByRole("button", { name: "Create vault" });
+  await page.getByLabel("Passphrase", { exact: true }).fill("password1");
+  await page.getByLabel("Type it again").fill("password1");
+  await page.getByRole("checkbox").check();
+  expect(await create.isDisabled()).toBe(true); // too weak
+  await page.getByLabel("Passphrase", { exact: true }).fill(PASS);
+  await page.getByLabel("Type it again").fill(PASS);
+  await page.getByLabel("Passphrase", { exact: true }).focus();
+  await shot(page, "2-create");
+  await create.click();
+  await expect
+    .poll(
+      async () =>
+        (await page.locator(".error").allTextContents()).join(" ") || heading(page).textContent(),
+      {
+        timeout: 15_000,
+      },
+    )
+    .toBe("Your recovery key");
+  const words = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+    " ",
+  );
+  expect(words.split(" ")).toHaveLength(24);
+  await shot(page, "3-recovery-words");
+  return words;
+}
+
+async function typeWords(page: Page, words: string) {
+  await page.getByRole("button", { name: "I've written them down" }).click();
+  await page.getByLabel("Recovery words").fill(words);
+  await page.getByRole("button", { name: "Confirm" }).click();
+}
+
+async function unlock(page: Page, how: "passphrase" | "words", value: string) {
+  await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+  if (how === "words")
+    await page.getByRole("button", { name: "Use my recovery key instead" }).click();
+  await page.getByLabel(how === "words" ? "Recovery words" : "Passphrase").fill(value);
+  await page.getByRole("button", { name: "Unlock" }).click();
+}
+
+const unlocked = (page: Page) =>
+  expect
+    .poll(() => heading(page).textContent(), { timeout: 15_000 })
+    .toBe("Your vault is unlocked");
+
+describe.runIf(enabled)("desktop app", () => {
+  afterEach(async () => {
+    for (const a of open) await a.close().catch(() => {});
+    open = [];
+  });
+
+  it("isolates the renderer: no Node, only the bridge, strict CSP, no navigation", async () => {
+    const { app, page } = await launch(mkdtempSync(join(tmpdir(), "nt-")));
+    await expect.poll(() => heading(page).textContent()).toBe("Connect your AWS account");
+    const probe = await page.evaluate(async () => {
+      // Playwright's evaluate bypasses CSP itself, so test what the page would run: an
+      // injected inline script must not execute.
+      const s = document.createElement("script");
+      s.textContent = "window.__inline = true";
+      document.head.append(s);
+      await new Promise((r) => setTimeout(r, 50));
+      const inlineRan = (window as { __inline?: boolean }).__inline === true;
+      return {
+        require: typeof (globalThis as { require?: unknown }).require,
+        process: typeof (globalThis as { process?: unknown }).process,
+        bridge: Object.keys(window.nautilus).sort(),
+        frozen: Object.isFrozen(window.nautilus),
+        inlineRan,
+        origin: location.origin,
+      };
+    });
+    expect(probe).toMatchObject({ require: "undefined", process: "undefined", frozen: true });
+    expect(probe.inlineRan).toBe(false);
+    expect(probe.origin).toBe("app://bundle");
+    expect(probe.bridge).toContain("unlockWithPassphrase");
+    expect(probe.bridge).not.toContain("invoke");
+    expect(await app.evaluate(({ safeStorage }) => safeStorage.getSelectedStorageBackend())).toBe(
+      "gnome_libsecret",
+    );
+    await shot(page, "1-connect");
+    const csp = await app.evaluate(async ({ net }) =>
+      (await net.fetch("app://bundle/index.html")).headers.get("content-security-policy"),
+    );
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).not.toContain("unsafe");
+
+    // Main validates every call.
+    const bad = await page.evaluate(() =>
+      (window.nautilus.connect as unknown as (x: unknown) => Promise<unknown>)({ bucket: "../x" }),
+    );
+    expect(bad).toMatchObject({ ok: false, error: { name: "TypeError" } });
+
+    await page.evaluate(() => {
+      location.href = "https://example.com/";
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    expect(page.url()).toBe("app://bundle/index.html");
+    const popup = await page.evaluate(() => window.open("https://example.com/") === null);
+    expect(popup).toBe(true);
+  });
+
+  it("connects, creates a vault, confirms the words, and unlocks both ways after a relaunch", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    let { app, page } = await launch(userData);
+
+    // A wrong bucket name is explained, and nothing is saved.
+    await connect(page, "no-such-bucket-e2e");
+    // (AWS says NoSuchBucket; SeaweedFS says AccessDenied. Either way: explained, not saved.)
+    await expect
+      .poll(() => page.getByRole("alert").textContent())
+      .toMatch(/no bucket with that name|AWS refused access/);
+    expect(await heading(page).textContent()).toBe("Connect your AWS account");
+    await page.getByLabel("Bucket name").fill(bucket);
+    await page.getByRole("button", { name: "Test and connect" }).click();
+
+    const words = await createVault(page);
+    // A wrong confirmation is refused.
+    const wrong = words.split(" ");
+    wrong[3] = wrong[3] === "abandon" ? "ability" : "abandon";
+    await typeWords(page, wrong.join(" "));
+    await expect.poll(() => page.getByRole("alert").textContent()).toMatch(/recovery (key|words)/);
+    await page.getByLabel("Recovery words").fill(words);
+    await page.getByRole("button", { name: "Confirm" }).click();
+    await unlocked(page);
+    await shot(page, "4-unlocked");
+    expect(await page.locator(".facts").textContent()).toContain("Confirmed");
+    expect(await page.locator(".facts").textContent()).toContain("(this computer)");
+    expect(await page.locator(".banner").count()).toBe(0);
+
+    // The AWS key is stored encrypted by the keychain, never in the clear.
+    const secretFiles = readdirSync(join(userData, "secrets"));
+    expect(secretFiles.sort()).toEqual(["aws-credentials.bin", "device-x25519.bin"]);
+    const stored = readFileSync(join(userData, "secrets", "aws-credentials.bin"));
+    expect(stored.includes(Buffer.from(KEY.secret))).toBe(false);
+    expect(stored.includes(Buffer.from(Buffer.from(KEY.secret).toString("base64")))).toBe(false);
+    expect(readFileSync(join(userData, "config.json"), "utf8")).not.toContain(KEY.secret);
+
+    await page.getByRole("button", { name: "Lock" }).click();
+    await unlock(page, "passphrase", "not the passphrase");
+    await expect.poll(() => page.getByRole("alert").textContent()).toContain("doesn't unlock");
+    await shot(page, "5-unlock-wrong");
+    await page.getByLabel("Passphrase").fill(PASS);
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await unlocked(page);
+    await close(app);
+
+    // Relaunch: the connection is remembered, the vault starts locked.
+    ({ app, page } = await launch(userData));
+    await unlock(page, "words", words.toUpperCase());
+    await unlocked(page);
+    // Still one device: unlocking again doesn't re-register this computer.
+    expect(await page.locator(".facts li").count()).toBe(1);
+
+    // Replace the recovery key; the old words stop working.
+    await page.getByRole("button", { name: "Replace recovery key" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Your new recovery key");
+    const fresh = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+      " ",
+    );
+    expect(fresh).not.toBe(words);
+    await typeWords(page, fresh);
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+    await unlock(page, "words", words);
+    await expect.poll(() => page.getByRole("alert").textContent()).toContain("don't match");
+    await page.getByLabel("Recovery words").fill(fresh);
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await unlocked(page);
+  });
+
+  it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    let { app, page } = await launch(userData);
+    await connect(page, await newBucket());
+    await createVault(page);
+    await close(app); // quit while the words are on screen
+
+    ({ app, page } = await launch(userData));
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+    await expect.poll(() => page.locator(".banner").textContent()).toContain("never confirmed");
+    await shot(page, "6-unconfirmed");
+    await page.getByRole("button", { name: "Make a new recovery key" }).click();
+    const fresh = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+      " ",
+    );
+    await typeWords(page, fresh);
+    await unlocked(page);
+    expect(await page.locator(".banner").count()).toBe(0);
+    expect(await page.locator(".facts").textContent()).toContain("Confirmed");
+  });
+
+  it("refuses to run without a real keychain", async () => {
+    const { page } = await launch(mkdtempSync(join(tmpdir(), "nt-")), ["--password-store=basic"]);
+    await expect.poll(() => heading(page).textContent()).toBe("Nautilus can't start");
+    // On Linux, basic_text either reports encryption unavailable or is detected by name.
+    expect(await page.getByRole("alert").textContent()).toMatch(
+      /system keyring|keychain isn't available/,
+    );
+  });
+});
+
+describe.skipIf(enabled)("desktop app", () => {
+  it.skip("run test/e2e.sh (pnpm --filter @nautilus/desktop test:e2e) for the end-to-end tests", () => {});
+});

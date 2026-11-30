@@ -8,7 +8,14 @@ export const FORMAT_VERSION = 1 as const;
 
 export * from "./errors.js";
 
-export { SecretKey, randomBytes, wipe } from "./crypto/secret.js";
+export {
+  SecretKey,
+  randomBytes,
+  wipe,
+  secureMemory,
+  setSecureMemoryForTests,
+  type SecureMemory,
+} from "./crypto/secret.js";
 export {
   deriveSubkeys,
   disposeSubkeys,
@@ -30,6 +37,7 @@ export {
   type CalibrateOptions,
 } from "./crypto/kdf.js";
 export { recoveryKeyToWords, wordsToRecoveryKey } from "./crypto/recovery.js";
+export { generateDeviceKeyPair, devicePublicKey, type DeviceKeyPair } from "./crypto/device.js";
 
 export { cborDecode, cborEncode, decodeBody, type CborMap } from "./format/cbor.js";
 export { fromB64u, toB64u, fromHex, toHex } from "./format/encoding.js";
@@ -65,6 +73,7 @@ export {
   createVault,
   openVault,
   LockedVault,
+  PendingRecoveryKey,
   UnlockedVault,
   type CreateVaultOptions,
   type CreatedVault,

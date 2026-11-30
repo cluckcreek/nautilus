@@ -14,3 +14,8 @@ package-lock.json
 
 # Fuzzing working corpus and crashers (packages/core/fuzz/run.ts).
 packages/core/fuzz/.work/
+
+# Desktop app build output and e2e screenshots
+apps/desktop/out/
+apps/desktop/release/
+apps/desktop/test/.shots/

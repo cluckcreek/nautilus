@@ -1,0 +1,40 @@
+{
+  "name": "@nautilus/desktop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Nautilus desktop app (Electron).",
+  "license": "MIT",
+  "type": "module",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "dist": "electron-vite build && electron-builder --config electron-builder.yml",
+    "test": "vitest run",
+    "test:e2e": "sh test/e2e.sh",
+    "dist:dir": "electron-vite build && electron-builder --config electron-builder.yml --dir",
+    "test:packaged": "sh test/e2e.sh test/packaged.test.ts"
+  },
+  "dependencies": {
+    "@nautilus/core": "workspace:*",
+    "zod": "^3"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "@zxcvbn-ts/core": "^4.3.0",
+    "@zxcvbn-ts/language-common": "^4.2.0",
+    "@zxcvbn-ts/language-en": "^4.1.2",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "playwright-core": "^1.65.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.0"
+  },
+  "author": "Nautilus contributors"
+}
