@@ -1,0 +1,39 @@
+name: Deploy test
+
+# Deploys infra/cloudformation/nautilus.yaml to a sandbox AWS account, checks the bucket policy
+# against a real device key, and deletes everything again. Manual only; see .github/README.md
+# for the role it assumes.
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: AWS region
+        default: us-east-1
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-test
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: aws-sandbox
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm build
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.NAUTILUS_CI_ROLE_ARN }}
+          aws-region: ${{ inputs.region }}
+          role-duration-seconds: 3600
+      - run: pnpm --filter @nautilus/infra test:deploy
+        env:
+          NAUTILUS_TEST_S3_REGION: ${{ inputs.region }}
+          # Optional: a standing CloudFormation service role. Without it the test creates a
+          # temporary one and deletes it afterwards.
+          NAUTILUS_DEPLOY_ROLE_ARN: ${{ vars.NAUTILUS_DEPLOY_ROLE_ARN }}

@@ -1,6 +1,6 @@
 import { FormatError, UnsupportedError } from "../errors.js";
 import type { Argon2Params } from "../crypto/kdf.js";
-import { fromB64u, toB64u } from "./encoding.js";
+import { describeValue, fromB64u, toB64u } from "./encoding.js";
 
 /** Feature names this implementation understands in `requires` (spec §7.1). v1 defines none. */
 export const SUPPORTED_FEATURES: readonly string[] = [];
@@ -77,7 +77,9 @@ export class VaultDocument {
     if (json.format !== "nautilus-vault")
       throw new UnsupportedError("not a Nautilus vault (format field)");
     if (json.version !== 1)
-      throw new UnsupportedError(`vault.json version ${String(json.version)} is not supported`);
+      throw new UnsupportedError(
+        `vault.json version ${describeValue(json.version)} is not supported`,
+      );
     const requires = json.requires;
     if (!Array.isArray(requires) || !requires.every((r) => typeof r === "string")) {
       throw new FormatError("requires must be an array of strings");
@@ -173,7 +175,7 @@ export function parsePassphraseKdf(slot: KeySlotJson): { params: Argon2Params; s
   const kdf = slot.kdf;
   if (!isObject(kdf)) throw new FormatError(`passphrase slot ${slot.id} has no kdf`);
   if (kdf.alg !== "argon2id13")
-    throw new UnsupportedError(`KDF ${String(kdf.alg)} is not supported`);
+    throw new UnsupportedError(`KDF ${describeValue(kdf.alg)} is not supported`);
   if (
     typeof kdf.opslimit !== "number" ||
     typeof kdf.memlimit !== "number" ||

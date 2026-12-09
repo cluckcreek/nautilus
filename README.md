@@ -4,7 +4,49 @@ A free, open-source desktop app that backs up, syncs, shares and searches your f
 is encrypted on your device before it reaches your own AWS account. The project runs no servers
 and sees none of your data.
 
+> [!WARNING]
+> **This is a vibecoding experiment.** The design, code, tests and docs are being written by an
+> AI coding assistant (Claude Code), directed and reviewed by one person. It is a test of how far
+> that approach can go on software where mistakes are costly, not a product. The cryptography
+> has not been reviewed by anyone qualified to review it. Do not trust it with data you care
+> about.
+
 **Status:** milestone M0 (foundations). Nothing here is usable yet.
+
+## Goals
+
+- **Backup:** automatic, versioned, encrypted backups of chosen folders to your own S3 bucket,
+  with point-in-time restore. Backups ship first; everything else builds on the same encrypted
+  storage engine.
+- **Sync** between your devices, over the local network when possible and through S3 otherwise.
+- **Zero-knowledge sharing:** share links and file requests where AWS only ever stores
+  ciphertext.
+- **Search** across document contents, full-text and semantic, done locally.
+- **Transparency:** a local audit log, integrity checks, and a cost dashboard showing what your
+  data costs and where it is.
+
+## Principles
+
+- **You own everything.** Every resource lives on your devices or in your AWS account. Setup
+  deploys a CloudFormation template that creates your bucket and a least-privilege IAM policy;
+  you pay AWS directly, and the design keeps request counts and storage low.
+- **Nothing leaves your device unencrypted.** A random vault key encrypts everything; your
+  passphrase and a recovery key only unlock it. The passphrase is never stored, and AWS
+  credentials stay in the OS keychain.
+- **Auditable.** The storage format is a documented, versioned spec
+  ([`docs/format/v1.md`](docs/format/v1.md)) with test vectors, so anyone can write an
+  independent decrypter.
+- **Honest about loss.** Without your passphrase or recovery key your data cannot be recovered,
+  and the app says so plainly.
+
+**Not goals:** accounts, servers, telemetry or relays run by the project; server-side search or
+cross-user deduplication; real-time collaborative editing (sync is file-level).
+
+## Milestones
+
+M0, now in progress, lays the foundations: the format spec, crypto and key hierarchy, fuzz and
+crash-injection testing, the CloudFormation template, the desktop app shell, and CI. It ends
+with the format spec frozen for an external review. Backup and restore come next.
 
 ## Repository layout
 
@@ -17,6 +59,8 @@ and sees none of your data.
 | `apps/desktop`              | The Electron app (see its README)                                      |
 | `tools/format-vectors`      | Generates the test vectors and verifies them, using libsodium directly |
 | `infra/cloudformation`      | The CloudFormation template users deploy, and its tests                |
+| `.github/`                  | CI, nightly and deploy-test workflows (see `.github/README.md`)        |
+| `tools/ci`                  | Scripts CI uses that also run locally, such as the S3 emulator         |
 
 ## Development
 

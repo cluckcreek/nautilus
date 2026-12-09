@@ -17,6 +17,25 @@ export function fromB64u(s: string): Buffer {
   return b;
 }
 
+/**
+ * A short, safe description of an untrusted decoded value for an error message. Never calls the
+ * value's own toString: parsed JSON can carry {"toString": null}, and String() on that throws.
+ */
+export function describeValue(v: unknown): string {
+  switch (typeof v) {
+    case "string":
+      return JSON.stringify(v.length > 40 ? `${v.slice(0, 40)}…` : v);
+    case "number":
+    case "bigint":
+    case "boolean":
+    case "undefined":
+      return String(v);
+    default:
+      if (v === null) return "null";
+      return Array.isArray(v) ? "an array" : `a ${typeof v}`;
+  }
+}
+
 export function u16be(n: number): Buffer {
   const b = Buffer.alloc(2);
   b.writeUInt16BE(n);

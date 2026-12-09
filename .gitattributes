@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Fuzz seeds and crashers are raw bytes; never convert line endings.
+packages/core/fuzz/corpus/** binary

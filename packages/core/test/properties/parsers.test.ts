@@ -283,6 +283,23 @@ describe("vault.json properties", () => {
     );
   });
 
+  it("values whose toString can't be called give typed errors (found by a 10,000-run property)", () => {
+    const hostile: unknown[] = [
+      { toString: null },
+      { toString: 1 },
+      { valueOf: null, toString: null },
+    ];
+    const base = JSON.parse(vectorText("vault.json"));
+    const pass = base.keySlots.findIndex((s: { type: string }) => s.type === "passphrase");
+    for (const h of hostile) {
+      expect(vaultJson(Buffer.from(JSON.stringify({ ...base, version: h })))).toBe(false);
+      const doc = structuredClone(base);
+      doc.keySlots[pass].kdf.alg = h; // the document parses; reading the slot's kdf must not throw
+      expect(() => vaultJson(Buffer.from(JSON.stringify(doc)))).not.toThrow();
+      expect(vaultBody(cborEncode({ v: h }))).toBe(false);
+    }
+  });
+
   it("arbitrary bytes give typed errors only", () => {
     fc.assert(
       fc.property(fc.uint8Array({ maxLength: 512 }), (b) => void vaultJson(Buffer.from(b))),

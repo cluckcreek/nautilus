@@ -1,0 +1,80 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz-seconds:
+        description: Seconds per fuzz target
+        default: "3600"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [envelope, envelopePlaintext, cbor, vaultBody, vaultJson, recoveryWords, encoding]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm build
+      - run: pnpm fuzz ${{ matrix.target }} --time ${{ inputs.fuzz-seconds || '3600' }}
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashers-${{ matrix.target }}
+          path: packages/core/fuzz/.work/crashers/
+          if-no-files-found: ignore
+
+  crash:
+    name: Crash harness (${{ matrix.mode }}, fresh seeds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: in-process
+            seeds: 1000
+          - mode: process
+            seeds: 500
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      # Without --from the CLI picks a random start seed and prints it; a failure prints the
+      # seed and the command to replay it.
+      - run: pnpm crash --seeds ${{ matrix.seeds }} --mode ${{ matrix.mode }}
+
+  properties:
+    name: Property tests (10,000 runs each)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm build
+      - run: pnpm vitest run --project core --testTimeout 600000
+        env:
+          NAUTILUS_FC_RUNS: "10000"
+
+  vectors:
+    name: Test vectors regenerate unchanged
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm vectors
+      - name: No difference from the checked-in vectors
+        run: |
+          git status --porcelain -- docs/format/test-vectors
+          test -z "$(git status --porcelain -- docs/format/test-vectors)"
+      - run: pnpm vectors:verify

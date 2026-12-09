@@ -1,5 +1,6 @@
 import { decode, encode, rfc8949EncodeOptions } from "cborg";
 import { FormatError, UnsupportedError } from "../errors.js";
+import { describeValue } from "./encoding.js";
 
 /** Reserved, never a map key (spec §3): a plain JS object can't hold it as data. */
 const RESERVED_KEY = "__proto__";
@@ -83,7 +84,8 @@ export function isMap(x: unknown): x is CborMap {
 export function decodeBody(bytes: Uint8Array, what: string): CborMap {
   const v = cborDecode(bytes);
   if (!isMap(v)) throw new FormatError(`${what}: expected a CBOR map`);
-  if (v.v !== 1) throw new UnsupportedError(`${what}: unsupported body version ${String(v.v)}`);
+  if (v.v !== 1)
+    throw new UnsupportedError(`${what}: unsupported body version ${describeValue(v.v)}`);
   return v;
 }
 

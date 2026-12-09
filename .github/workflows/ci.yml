@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NAUTILUS_TEST_S3_ENDPOINT: http://localhost:18333
+  NAUTILUS_TEST_S3_BUCKET: nautilus-test
+  NAUTILUS_TEST_S3_REGION: us-east-1
+  # SeaweedFS runs without auth; the SDK still wants credentials to sign with.
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+
+jobs:
+  check:
+    name: Lint, typecheck, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - name: Test vectors (independent reader)
+        run: pnpm vectors:verify
+      - name: S3 emulator
+        run: sh tools/ci/s3-emulator.sh
+      - name: Unit, property, contract and crash tests
+        run: pnpm test
+
+  fuzz:
+    name: Fuzz (60 s per target)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm build
+      - run: pnpm fuzz --time 60
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashers
+          path: packages/core/fuzz/.work/crashers/
+          if-no-files-found: ignore
+
+  crash:
+    name: Crash harness (${{ matrix.mode }}, seeds 1-100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [in-process, process]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: pnpm crash --from 1 --seeds 100 --mode ${{ matrix.mode }}
+
+  cloudformation:
+    name: CloudFormation lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --disable-pip-version-check cfn-lint checkov
+      - run: sh infra/cloudformation/lint.sh
+
+  e2e:
+    name: Desktop end-to-end (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          electron: "true"
+      - run: pnpm build
+      - name: S3 emulator
+        run: sh tools/ci/s3-emulator.sh
+      - name: App in Xvfb with GNOME Keyring
+        run: pnpm --filter @nautilus/desktop test:e2e
+      - name: Packaged build
+        run: pnpm --filter @nautilus/desktop dist:dir --publish never
+      - name: Packaged build smoke test
+        run: pnpm --filter @nautilus/desktop test:packaged
+
+  desktop:
+    name: Desktop build and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          electron: "true"
+      - run: pnpm build
+      - name: Tests (no S3 emulator on this runner)
+        if: runner.os != 'Linux'
+        run: pnpm test
+        env:
+          NAUTILUS_TEST_S3_BUCKET: ""
+      - name: Unsigned installers
+        run: pnpm --filter @nautilus/desktop dist --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nautilus-${{ runner.os }}
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.exe
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,26 @@
+name: Setup
+description: Node from .nvmrc, pnpm from package.json, and a frozen install.
+inputs:
+  electron:
+    description: Download the Electron binary (only the desktop jobs need it).
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version-file: .nvmrc
+        cache: pnpm
+    - name: Install
+      shell: bash
+      run: pnpm install --frozen-lockfile
+      env:
+        ELECTRON_SKIP_BINARY_DOWNLOAD: ${{ inputs.electron == 'true' && '' || '1' }}
+    # pnpm may restore electron from its side-effects cache without running its postinstall,
+    # so fetch the binary explicitly; this is a no-op when it is already there.
+    - name: Electron binary
+      if: inputs.electron == 'true'
+      shell: bash
+      working-directory: apps/desktop
+      run: node node_modules/electron/install.js
