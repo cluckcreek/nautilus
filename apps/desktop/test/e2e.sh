@@ -14,5 +14,5 @@ fi
 # shellcheck disable=SC2086
 docker run --rm $shots --network host --init --shm-size=1g -u "$(id -u):$(id -g)" -e HOME=/tmp/home \
   -e NAUTILUS_TEST_S3_ENDPOINT="${NAUTILUS_TEST_S3_ENDPOINT:-http://localhost:18333}" \
-  -e NAUTILUS_E2E=1 -e NAUTILUS_E2E_SHOTS="${NAUTILUS_E2E_SHOTS:-}" \
+  -e GITHUB_ACTIONS -e NAUTILUS_E2E=1 -e NAUTILUS_E2E_SHOTS="${NAUTILUS_E2E_SHOTS:-}" \
   -v "$root:$root" -w "$PWD" nautilus-e2e "$root/node_modules/.bin/vitest" run "$@"
