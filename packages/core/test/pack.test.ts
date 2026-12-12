@@ -94,7 +94,8 @@ describe("packs", () => {
     expect(readdirSync(dir).sort()).toEqual(packs.map((p) => `${p.name}.pack`).sort());
     for (const p of packs) {
       expect(statSync(p.path).size).toBe(p.size);
-      expect(statSync(p.path).mode & 0o777).toBe(0o600);
+      // Windows has no POSIX permission bits.
+      if (process.platform !== "win32") expect(statSync(p.path).mode & 0o777).toBe(0o600);
     }
 
     const byId = new Map(chunks.map((c) => [c.id.toString("hex"), c]));
