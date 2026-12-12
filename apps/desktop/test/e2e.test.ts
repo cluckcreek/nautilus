@@ -299,6 +299,52 @@ describe.runIf(enabled)("desktop app", () => {
     await unlocked(page);
   });
 
+  it("says so when the recovery slot was changed behind its back, and replaces it", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    const { page } = await launch(userData);
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+
+    const at = { Bucket: bucket, Key: "vault.json" };
+    const text = await (await s3.send(new GetObjectCommand(at))).Body!.transformToString();
+    const doc = JSON.parse(text);
+    const slot = doc.keySlots.find((s: { type: string }) => s.type === "recovery");
+    const wrapped = Buffer.from(slot.wrappedKey, "base64url");
+    wrapped[60]! ^= 1;
+    slot.wrappedKey = wrapped.toString("base64url");
+    await s3.send(new PutObjectCommand({ ...at, Body: JSON.stringify(doc) }));
+
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+    await expect
+      .poll(() => page.locator(".banner").textContent())
+      .toContain("recovery key may no longer open");
+    expect(await page.locator(".facts").textContent()).toContain("Damaged");
+    await shot(page, "8-damaged-slot");
+    await page.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Your new recovery key");
+    const fresh = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+      " ",
+    );
+    // Giving up changes nothing; going through with it fixes the slot.
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await unlocked(page);
+    expect(await page.locator(".facts").textContent()).toContain("Damaged");
+    await page.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Your new recovery key");
+    const words = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+      " ",
+    );
+    expect(words).not.toBe(fresh);
+    await typeWords(page, words);
+    await unlocked(page);
+    expect(await page.locator(".banner").count()).toBe(0);
+    expect(await page.locator(".facts").textContent()).toContain("Confirmed");
+  });
+
   it("refuses to run without a real keychain", async () => {
     const { page } = await launch(mkdtempSync(join(tmpdir(), "nt-")), ["--password-store=basic"]);
     await expect.poll(() => heading(page).textContent()).toBe("Nautilus can't start");

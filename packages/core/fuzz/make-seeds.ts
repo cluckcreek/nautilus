@@ -79,7 +79,9 @@ const vectorBody = Buffer.from(vector("vault-inputs.json").body.payload, "hex");
 const bodies: Record<string, VaultBody> = {
   empty: emptyVaultBody(),
   "one-device": {
-    ...emptyVaultBody([{ id: "AQEBAQEBAQE", type: "recovery", created: 1700000000 }]),
+    ...emptyVaultBody([
+      { id: "AQEBAQEBAQE", type: "recovery", created: 1700000000, hash: Buffer.alloc(32, 8) },
+    ]),
     devices: [
       { id: Buffer.alloc(16, 1), name: "laptop", pub: Buffer.alloc(32, 2), added: 1700000000 },
     ],
@@ -88,6 +90,7 @@ const bodies: Record<string, VaultBody> = {
   "revoked-and-request": {
     ...emptyVaultBody(),
     rev: 7,
+    history: Array.from({ length: 6 }, (_, i) => Buffer.alloc(32, i)),
     requires: ["future-feature"],
     devices: [
       {

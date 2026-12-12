@@ -13,6 +13,7 @@ export const EnvelopeType = {
   VaultBody: 0x02,
   DataChunk: 0x10,
   TreePage: 0x11,
+  ChunkList: 0x12,
   PackTrailer: 0x20,
   Index: 0x30,
   Snapshot: 0x40,
@@ -32,6 +33,7 @@ export const MAX_PAYLOAD: Readonly<Record<EnvelopeType, number>> = {
   [EnvelopeType.VaultBody]: 1 * MiB,
   [EnvelopeType.DataChunk]: 8 * MiB,
   [EnvelopeType.TreePage]: 4 * MiB,
+  [EnvelopeType.ChunkList]: 4 * MiB,
   [EnvelopeType.PackTrailer]: 16 * MiB,
   [EnvelopeType.Index]: 64 * MiB,
   [EnvelopeType.Snapshot]: 1 * MiB,
@@ -42,7 +44,9 @@ export const MAX_PAYLOAD: Readonly<Record<EnvelopeType, number>> = {
 };
 
 const isKnownType = (t: number): t is EnvelopeType => Object.hasOwn(MAX_PAYLOAD, t);
-const isChunkType = (t: number) => t === EnvelopeType.DataChunk || t === EnvelopeType.TreePage;
+/** The types stored as pack records, named by the hash of their content (spec §8.1). */
+export const isChunkType = (t: number): boolean =>
+  t === EnvelopeType.DataChunk || t === EnvelopeType.TreePage || t === EnvelopeType.ChunkList;
 
 const HEADER = 2;
 const NONCE = 24;
@@ -56,14 +60,18 @@ const MAGIC = Buffer.from("nautilus", "ascii");
 
 /**
  * The padded plaintext length for `len` bytes of flags, body and the 0x80 marker (spec §6.1).
- * Key slots are always 64 bytes. Everything else is rounded up to a multiple of 1 KiB or, above
- * 16 KiB, of the Padmé granularity 2^(E-S), which hides the length to within about 6%.
+ * Key slots are always 64 bytes. Everything else is padded so that nonce, ciphertext and tag
+ * together are a multiple of 1 KiB or, from 32 KiB, of the Padmé granularity 2^(E-S), which hides
+ * the length to within about 6%. Counting the nonce and tag keeps a pack's size from giving away
+ * how many records it holds.
  */
 export function paddedLength(type: EnvelopeType, len: number): number {
-  const E = 31 - Math.clz32(len); // floor(log2 len)
+  if (type === EnvelopeType.KeySlot) return Math.ceil(len / 64) * 64;
+  const L = len + NONCE + TAG;
+  const E = 31 - Math.clz32(L); // floor(log2 L)
   const S = 32 - Math.clz32(E); // floor(log2 E) + 1
-  const g = type === EnvelopeType.KeySlot ? 64 : Math.max(1024, 2 ** (E - S));
-  return Math.ceil(len / g) * g;
+  const g = Math.max(1024, 2 ** (E - S));
+  return Math.ceil(L / g) * g - NONCE - TAG;
 }
 
 function aad(version: number, type: number, vaultId: Uint8Array, name: string): Buffer {
@@ -124,7 +132,11 @@ export function sealEnvelope(o: SealOptions): Buffer {
     nonce,
     o.key.bytes,
   );
-  if (o.type === EnvelopeType.KeySlot) sodium.sodium_memzero(plaintext);
+  if (o.type === EnvelopeType.KeySlot || o.type === EnvelopeType.VaultBody) {
+    // These carry keys: the VK, and the private keys of file requests.
+    sodium.sodium_memzero(plaintext);
+    if (flags & FLAG_ZSTD) sodium.sodium_memzero(body as Buffer);
+  }
   return out;
 }
 

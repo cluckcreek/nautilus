@@ -2,10 +2,14 @@ import {
   AuthError,
   ConflictError,
   FormatError,
+  NotFoundError,
+  OutcomeUnknownError,
+  RequestRefusedError,
   RollbackError,
   SlotReplacedError,
   UnsupportedError,
   VaultExistsError,
+  type DocumentId,
 } from "../errors.js";
 import { blake2b256 } from "../crypto/hash.js";
 import { deriveSubkeys, disposeSubkeys, recoveryKek, type Subkeys } from "../crypto/hkdf.js";
@@ -24,6 +28,7 @@ import { keySlotBindingName, VAULT_JSON_KEY } from "../format/names.js";
 import {
   emptyVaultBody,
   encodeVaultBody,
+  MAX_HISTORY,
   parseVaultBody,
   type SlotRecord,
   type VaultBody,
@@ -31,6 +36,7 @@ import {
 import {
   MAX_VAULT_JSON,
   parsePassphraseKdf,
+  slotHash,
   SUPPORTED_FEATURES,
   VaultDocument,
   type KeySlotJson,
@@ -39,7 +45,7 @@ import type { ObjectStore } from "../store/object-store.js";
 
 const JSON_TYPE = { contentType: "application/json" };
 const BODY_NAME = "vault.json";
-/** How often an update re-reads and retries after losing a conditional write. */
+/** How often a write of vault.json is tried in all, after losing a race or an unclear failure. */
 const MAX_UPDATE_ATTEMPTS = 5;
 
 /** Reads vault.json, refusing an oversized one before downloading it (spec §7). */
@@ -112,31 +118,51 @@ function wrap(
 /** `doc` with `body` sealed into it. The body must already describe `doc` (spec §7.3). */
 function withSealedBody(keys: Subkeys, doc: VaultDocument, body: VaultBody): VaultDocument {
   checkBodyMatches(doc, body);
-  return doc.withBody(
-    toB64u(
-      sealEnvelope({
-        type: EnvelopeType.VaultBody,
-        key: keys.meta,
-        vaultId: doc.vaultId,
-        name: BODY_NAME,
-        payload: encodeVaultBody(body),
-      }),
-    ),
-  );
+  const payload = encodeVaultBody(body);
+  try {
+    return doc.withBody(
+      toB64u(
+        sealEnvelope({
+          type: EnvelopeType.VaultBody,
+          key: keys.body,
+          vaultId: doc.vaultId,
+          name: BODY_NAME,
+          payload,
+        }),
+      ),
+    );
+  } finally {
+    wipe(payload);
+  }
 }
 
 function openBody(keys: Subkeys, doc: VaultDocument): VaultBody {
-  const body = parseVaultBody(
-    openEnvelope(doc.body, {
-      expectedType: EnvelopeType.VaultBody,
-      key: keys.meta,
-      vaultId: doc.vaultId,
-      name: BODY_NAME,
-    }),
-  );
-  checkBodyMatches(doc, body);
-  return body;
+  const payload = openEnvelope(doc.body, {
+    expectedType: EnvelopeType.VaultBody,
+    key: keys.body,
+    vaultId: doc.vaultId,
+    name: BODY_NAME,
+  });
+  try {
+    const body = parseVaultBody(payload);
+    checkBodyMatches(doc, body);
+    return body;
+  } finally {
+    wipe(payload); // the body holds copies
+  }
 }
+
+/** The body's record of a slot this device just made (spec §7.3). */
+const slotRecord = (slot: KeySlotJson, created: number): SlotRecord => ({
+  id: slot.id,
+  type: slot.type,
+  created,
+  hash: slotHash(slot),
+});
+
+/** The slots that something other than Nautilus changed since they were written (spec §7.3). */
+const damagedSlotsOf = (doc: VaultDocument, body: VaultBody): KeySlotJson[] =>
+  doc.keySlots.filter((slot, i) => !slotHash(slot).equals(body.slots[i]!.hash));
 
 /**
  * The plaintext `requires` and slot list must be the ones the body authenticates (spec §7.3).
@@ -166,29 +192,53 @@ export interface VaultAnchor {
   bodyHash: string;
 }
 
-const anchorOf = (doc: VaultDocument, body: VaultBody): VaultAnchor => ({
+const bodyHashOf = (doc: VaultDocument): Buffer => blake2b256(doc.body);
+
+const documentId = (doc: VaultDocument): DocumentId => ({
   vaultId: toHex(doc.vaultId),
+  bodyHash: toHex(bodyHashOf(doc)),
+});
+
+const anchorOf = (doc: VaultDocument, body: VaultBody): VaultAnchor => ({
+  ...documentId(doc),
   rev: body.rev,
-  bodyHash: toHex(blake2b256(doc.body)),
 });
 
 function checkSameVault(seen: VaultAnchor, doc: VaultDocument): void {
   if (toHex(doc.vaultId) !== seen.vaultId)
-    throw new RollbackError("vault.json now belongs to a different vault");
+    throw new RollbackError("vault.json now belongs to a different vault", documentId(doc));
 }
 
-/** Throws RollbackError unless `doc` is the document `seen` describes or a later one (spec §7.5). */
+/**
+ * True if the document `doc`, with this `body`, is revision `rev` with body hash `hash` or was built
+ * on it. False if it wasn't, undefined if its history doesn't reach back that far (spec §7.5).
+ */
+function descendsFrom(
+  doc: VaultDocument,
+  body: VaultBody,
+  rev: number,
+  hash: string,
+): boolean | undefined {
+  const ahead = body.rev - rev;
+  if (ahead < 0) return false;
+  if (ahead === 0) return toHex(bodyHashOf(doc)) === hash;
+  if (ahead > body.history.length) return undefined;
+  return toHex(body.history[ahead - 1]!) === hash;
+}
+
+/** Throws RollbackError unless `doc` is the document `seen` describes or was built on it (spec §7.5). */
 function checkNotRolledBack(seen: VaultAnchor, doc: VaultDocument, body: VaultBody): void {
   checkSameVault(seen, doc);
-  const now = anchorOf(doc, body);
-  if (now.rev < seen.rev)
-    throw new RollbackError(
-      `vault.json is an old copy: revision ${now.rev}, but this device has seen ${seen.rev}`,
-    );
-  if (now.rev === seen.rev && now.bodyHash !== seen.bodyHash)
-    throw new RollbackError(
-      `vault.json has a different revision ${now.rev} than the one this device has seen`,
-    );
+  const ok = descendsFrom(doc, body, seen.rev, seen.bodyHash);
+  if (ok) return;
+  throw new RollbackError(
+    body.rev < seen.rev
+      ? `vault.json is an old copy: revision ${body.rev}, but this device has seen ${seen.rev}`
+      : ok === undefined
+        ? `vault.json has changed too often (revision ${seen.rev} to ${body.rev}) to tell whether it was rolled back in between`
+        : `vault.json was not built on the revision ${seen.rev} that this device has seen`,
+    documentId(doc),
+  );
 }
 
 function recoverySlot(vk: SecretKey, vaultId: Buffer, recovery: SecretKey) {
@@ -206,21 +256,28 @@ function recoverySlot(vk: SecretKey, vaultId: Buffer, recovery: SecretKey) {
   }
 }
 
-/** The id of the recovery slot in `doc` that `words` unwrap. AuthError if none does. */
-function recoverySlotFor(doc: VaultDocument, words: string): string {
+/** The id of the recovery slot in `doc` from which `words` unwrap `vk`. AuthError if none does. */
+function recoverySlotFor(doc: VaultDocument, vk: SecretKey, words: string): string {
   const recovery = wordsToRecoveryKey(words);
   try {
     const kek = recoveryKek(recovery);
     try {
       for (const slot of doc.slotsOfType("recovery")) {
         try {
-          openEnvelope(fromB64u(slot.wrappedKey), {
-            expectedType: EnvelopeType.KeySlot,
-            key: kek,
-            vaultId: doc.vaultId,
-            name: keySlotBindingName(slot.type, slot.id),
-          }).fill(0);
-          return slot.id;
+          const held = SecretKey.take(
+            openEnvelope(fromB64u(slot.wrappedKey), {
+              expectedType: EnvelopeType.KeySlot,
+              key: kek,
+              vaultId: doc.vaultId,
+              name: keySlotBindingName(slot.type, slot.id),
+            }),
+          );
+          try {
+            // A slot that opens but holds some other key is of no use to the user (spec §7.2).
+            if (held.equals(vk)) return slot.id;
+          } finally {
+            held.dispose();
+          }
         } catch (e) {
           // A malformed slot is skipped like one that doesn't unwrap (spec §7.2).
           if (!(e instanceof AuthError || e instanceof FormatError)) throw e;
@@ -235,15 +292,21 @@ function recoverySlotFor(doc: VaultDocument, words: string): string {
   throw new AuthError("those words are not this vault's recovery key");
 }
 
-/** True if the body names one of the document's recovery slots as confirmed (spec §7.3). */
+/** True if the body names an undamaged recovery slot of the document as confirmed (spec §7.3). */
 function isRecoveryConfirmed(doc: VaultDocument, body: VaultBody): boolean {
-  return doc.slotsOfType("recovery").some((s) => s.id === body.recoveryConfirmed);
+  const damaged = damagedSlotsOf(doc, body);
+  return doc
+    .slotsOfType("recovery")
+    .some((s) => s.id === body.recoveryConfirmed && !damaged.includes(s));
 }
 
 /**
  * A new recovery key, not yet in the vault (spec §7.2). Show `words`, have the user type them
- * back, and pass what they typed to `confirm`, which writes the new slot. `discard` if the user
- * gives up; the old recovery key stays in place.
+ * back, and pass what they typed to `confirm`, which writes the new slot. If the user gives up, call
+ * `cancel`.
+ *
+ * If `confirm` throws OutcomeUnknownError, the new words may or may not have replaced the old ones.
+ * Tell the user to keep both, and call `confirm` again or `cancel` to find out.
  */
 export class PendingRecoveryKey {
   #key: SecretKey | null;
@@ -253,6 +316,7 @@ export class PendingRecoveryKey {
   constructor(
     key: SecretKey,
     readonly confirm: (typed: string) => Promise<void>,
+    readonly settle: () => Promise<boolean>,
   ) {
     this.#key = key;
     this.words = recoveryKeyToWords(key);
@@ -275,6 +339,19 @@ export class PendingRecoveryKey {
     return this.#key;
   }
 
+  /**
+   * Gives up on the new key. If an earlier `confirm` ended without a clear outcome, this first finds
+   * out, or makes sure, whether it took effect. `replaced` is true if it did: then the new words
+   * are the vault's recovery key, and the old ones no longer work. Throws OutcomeUnknownError, and
+   * keeps the new key, if it still can't tell.
+   */
+  async cancel(): Promise<{ replaced: boolean }> {
+    const replaced = await this.settle();
+    this.discard();
+    return { replaced };
+  }
+
+  /** Wipes the new key without finding out anything: for when the vault locks. See `cancel`. */
   discard(): void {
     this.#key?.dispose();
     this.#key = null;
@@ -294,26 +371,13 @@ export async function createVault(o: CreateVaultOptions): Promise<CreatedVault> 
     const recSlot = recoverySlot(vk, vaultId, recovery);
     const recoveryWords = recoveryKeyToWords(recovery);
     const keySlots = [pass, recSlot];
-    const body = emptyVaultBody(
-      keySlots.map(({ id, type }) => ({ id, type, created: created.getTime() })),
-    );
+    const body = emptyVaultBody(keySlots.map((s) => slotRecord(s, created.getTime())));
     const doc = withSealedBody(
       keys,
       VaultDocument.create({ vaultId, created: rfc3339(created), keySlots, body: "" }),
       body,
     );
-    const bytes = doc.serialize();
-    let etag: string;
-    try {
-      ({ etag } = await o.store.putIfAbsent(VAULT_JSON_KEY, bytes, JSON_TYPE));
-    } catch (e) {
-      if (!(e instanceof ConflictError)) throw e;
-      // A lost response looks like a conflict when the SDK retries: was the vault ours?
-      const mine = await ownWrite(o.store, bytes);
-      if (mine === undefined)
-        throw new VaultExistsError("a vault already exists in this bucket", { cause: e });
-      etag = mine;
-    }
+    const etag = await putNewVault(o.store, doc);
     return {
       vault: new UnlockedVault(o.store, doc, etag, vk, keys, body),
       recoveryWords,
@@ -328,14 +392,31 @@ export async function createVault(o: CreateVaultOptions): Promise<CreatedVault> 
 }
 
 /**
- * After a conditional write of vault.json reports a conflict: the current ETag if vault.json
- * holds exactly `bytes`, i.e. our write landed and only its response was lost (an SDK retry
- * then fails its own condition). Every write we make contains fresh random bytes (a vault ID,
- * salt or nonce), so no other writer produces the same document. Undefined otherwise.
+ * Creates vault.json and returns its ETag. A failure doesn't prove that nothing was written: the
+ * response may have been lost (spec §7.4). So look, and try again if nothing is there.
  */
-async function ownWrite(store: ObjectStore, bytes: Buffer): Promise<string | undefined> {
-  const latest = await readVaultJson(store);
-  return latest.body.equals(bytes) ? latest.etag : undefined;
+async function putNewVault(store: ObjectStore, doc: VaultDocument): Promise<string> {
+  const bytes = doc.serialize();
+  for (let attempt = 1; ; attempt++) {
+    let failure: unknown;
+    try {
+      return (await store.putIfAbsent(VAULT_JSON_KEY, bytes, JSON_TYPE)).etag;
+    } catch (e) {
+      if (e instanceof RequestRefusedError && attempt === 1) throw e;
+      failure = e;
+    }
+    try {
+      const latest = await readVaultJson(store);
+      if (latest.body.equals(bytes)) return latest.etag;
+      if (!VaultDocument.parse(latest.body).vaultId.equals(doc.vaultId)) break;
+    } catch (e) {
+      if (e instanceof UnsupportedError) break; // someone's vault, from a later version
+      if (e instanceof NotFoundError && attempt < MAX_UPDATE_ATTEMPTS) continue;
+      failure = e;
+    }
+    throw new OutcomeUnknownError("can't tell whether the vault was created", { cause: failure });
+  }
+  throw new VaultExistsError("a vault already exists in this bucket");
 }
 
 export interface OpenVaultOptions {
@@ -344,6 +425,11 @@ export interface OpenVaultOptions {
    * With it, an older vault.json or another vault's is refused with RollbackError (spec §7.5).
    */
   anchor?: VaultAnchor | undefined;
+  /**
+   * A document the user was asked about after a RollbackError and accepted (`RollbackError.refused`).
+   * The anchor is not checked against that one document. It still is against any other.
+   */
+  accept?: DocumentId | undefined;
 }
 
 /** Reads vault.json. Nothing is decrypted until one of the unlock methods is called. */
@@ -353,8 +439,12 @@ export async function openVault(
 ): Promise<LockedVault> {
   const { body, etag } = await readVaultJson(store);
   const doc = VaultDocument.parse(body);
-  if (opts.anchor) checkSameVault(opts.anchor, doc);
-  return new LockedVault(store, doc, etag, opts.anchor);
+  const { accept } = opts;
+  const id = documentId(doc);
+  const accepted = accept?.vaultId === id.vaultId && accept.bodyHash === id.bodyHash;
+  const anchor = accepted ? undefined : opts.anchor;
+  if (anchor) checkSameVault(anchor, doc);
+  return new LockedVault(store, doc, etag, anchor);
 }
 
 export class LockedVault {
@@ -447,7 +537,10 @@ export class UnlockedVault {
   #keys: Subkeys | null;
   #doc: VaultDocument;
   #etag: string;
-  #body: VaultBody;
+  #body: VaultBody | null;
+  #anchor: VaultAnchor;
+  /** The last update queued. They run one at a time, so an older one can't finish last. */
+  #updates: Promise<unknown> = Promise.resolve();
   /** Slots this session tried to write. A failed write may have landed, so they are not a surprise. */
   readonly #ownSlots = new Set<string>();
 
@@ -465,6 +558,7 @@ export class UnlockedVault {
     this.#vk = vk;
     this.#keys = keys;
     this.#body = body;
+    this.#anchor = anchorOf(doc, body);
   }
 
   get vaultId(): Buffer {
@@ -476,32 +570,49 @@ export class UnlockedVault {
   get etag(): string {
     return this.#etag;
   }
+  /** A copy of the decrypted body. Throws once the vault is locked. */
   get body(): VaultBody {
-    return structuredClone(this.#body);
+    return structuredClone(this.#openBody());
   }
-  /** Save this after every unlock and update, and pass it to openVault next time (spec §7.5). */
+  #openBody(): VaultBody {
+    if (!this.#body) throw new AuthError("vault is locked");
+    return this.#body;
+  }
+  /**
+   * Save this after every unlock and update, failed ones too, and pass it to openVault next time
+   * (spec §7.5). Still available after `lock`.
+   */
   get anchor(): VaultAnchor {
-    return anchorOf(this.#doc, this.#body);
+    return { ...this.#anchor };
   }
   get locked(): boolean {
     return this.#keys === null;
   }
 
   /**
-   * True once the user has confirmed the current recovery key (spec §7.3). Until then the app
-   * offers to confirm or replace it, and doesn't start backups.
+   * True once the user has confirmed the current recovery key, and its slot is still as it was
+   * written (spec §7.3). Until then the app offers to confirm or replace it, and doesn't start
+   * backups.
    */
   get recoveryConfirmed(): boolean {
-    return isRecoveryConfirmed(this.#doc, this.#body);
+    return isRecoveryConfirmed(this.#doc, this.#openBody());
   }
 
   /**
-   * Records that the user re-typed the recovery words: `typed` must unwrap one of the vault's
-   * recovery slots (AuthError otherwise, FormatError if it isn't a valid set of words).
+   * The key slots that something other than Nautilus changed (spec §7.3). The passphrase or recovery
+   * key they belong to may no longer open the vault: tell the user, and offer to replace it.
+   */
+  get damagedSlots(): { id: string; type: string }[] {
+    return damagedSlotsOf(this.#doc, this.#openBody()).map(({ id, type }) => ({ id, type }));
+  }
+
+  /**
+   * Records that the user re-typed the recovery words: `typed` must unwrap this vault's key from
+   * one of its recovery slots (AuthError otherwise, FormatError if it isn't a valid set of words).
    * SlotReplacedError if another device has replaced the recovery key since.
    */
   async confirmRecovery(typed: string): Promise<void> {
-    const id = recoverySlotFor(this.#doc, typed);
+    const id = recoverySlotFor(this.#doc, this.#vaultKey(), typed);
     await this.#update((doc, body) => {
       if (!doc.slotsOfType("recovery").some((s) => s.id === id))
         throw new SlotReplacedError("the recovery key was changed on another device");
@@ -522,13 +633,32 @@ export class UnlockedVault {
     const replacing = this.#slotIds("recovery");
     // Built once, so a retry, here or by the caller, recognises its own earlier write.
     let slot: KeySlotJson | undefined;
+    /** True while a write of `slot` may have landed, or may still land. */
+    let unsettled = false;
     const pending: PendingRecoveryKey = new PendingRecoveryKey(
       SecretKey.random(32),
       async (typed) => {
         if (!pending.matches(typed)) throw new AuthError("the words typed don't match");
         slot ??= recoverySlot(this.#vaultKey(), this.vaultId, pending.key);
-        await this.#replaceSlot(slot, created, replacing);
+        try {
+          await this.#replaceSlot(slot, created, replacing);
+        } catch (e) {
+          if (e instanceof ConflictError) unsettled = false;
+          else if (!(e instanceof RequestRefusedError)) unsettled = true;
+          throw e;
+        }
         pending.discard();
+      },
+      async () => {
+        if (!unsettled) return false;
+        let held = false;
+        // Either finds the slot, or lands a write that the earlier one can't follow.
+        await this.#update((doc, body) => {
+          held = doc.slotsOfType("recovery").some((s) => s.id === slot!.id);
+          return held ? null : { doc, body };
+        });
+        unsettled = false;
+        return held;
       },
     );
     return pending;
@@ -541,7 +671,8 @@ export class UnlockedVault {
   /**
    * Puts `slot` in place of the slots of its type, as a compare-and-swap: only while the document
    * still holds the ones the caller meant to replace (spec §7.4). A new recovery slot is marked
-   * confirmed in the same write.
+   * confirmed in the same write. Any error but ConflictError and RequestRefusedError leaves it open
+   * whether the slot was replaced.
    */
   async #replaceSlot(slot: KeySlotJson, created: number, replacing: string[]): Promise<void> {
     const { id, type } = slot;
@@ -557,7 +688,7 @@ export class UnlockedVault {
       return {
         doc: doc.withSlotsReplaced(type, slot),
         body: type === "recovery" ? { ...body, recoveryConfirmed: id } : body,
-        added: { id, type, created },
+        added: slotRecord(slot, created),
       };
     });
   }
@@ -578,6 +709,8 @@ export class UnlockedVault {
    * old copy of vault.json can still use the old passphrase (spec §2). SlotReplacedError if
    * another device changed the passphrase since this one last read vault.json; by then this
    * vault holds the newer document, so the caller can ask the user and try again.
+   * OutcomeUnknownError if it can't tell whether the change was saved: the user then needs to keep
+   * both passphrases until one of them has opened the vault.
    */
   async changePassphrase(
     newPassphrase: string,
@@ -596,65 +729,135 @@ export class UnlockedVault {
 
   /**
    * Applies `mutate` to the vault body and writes it back. If another device wrote first,
-   * `mutate` runs again on the newer body, so it must be idempotent: written as "make it so"
-   * (add the device unless present) rather than "do it again" (append), since in rare cases
-   * (our write lands, its response is lost, and another device writes before we re-read) the
-   * newer body already contains our change. Changes to `rev`, `requires` and `slots` are ignored:
-   * core maintains them.
+   * `mutate` runs again on the newer body. It should still be written as "make it so" (add the
+   * device unless present) rather than "do it again" (append): core notices when its earlier write
+   * had landed after all, but only for the last 64 revisions. Changes to `rev`, `history`, `requires`
+   * and `slots` are ignored: core maintains them. OutcomeUnknownError if it can't tell whether the
+   * change was saved.
    */
   async updateBody(mutate: (body: VaultBody) => VaultBody | void): Promise<void> {
     await this.#update((doc, body) => ({ doc, body: mutate(body) ?? body }));
   }
 
   /** Runs one read-change-write cycle (spec §7.4). `apply` returns null if there is nothing to do. */
-  async #update(apply: (doc: VaultDocument, body: VaultBody) => Change | null): Promise<void> {
+  #update(apply: (doc: VaultDocument, body: VaultBody) => Change | null): Promise<void> {
+    const run = this.#updates.then(() => this.#updateNow(apply));
+    this.#updates = run.catch(() => {});
+    return run;
+  }
+
+  async #updateNow(apply: (doc: VaultDocument, body: VaultBody) => Change | null): Promise<void> {
+    /** What was last sent, for as long as it may still land: then only the same bytes are sent again. */
+    let sent: { doc: VaultDocument; body: VaultBody; bytes: Buffer } | undefined;
     for (let attempt = 1; ; attempt++) {
-      const keys = this.keys; // throws if locked, including while a write was in flight
-      const body = this.#body;
-      const change = apply(this.#doc, structuredClone(body));
-      if (!change) return;
-      const requires = [...change.doc.requires];
-      const slots = change.doc.keySlots.map(({ id }) => {
-        const known = [...body.slots, ...(change.added ? [change.added] : [])];
-        return known.find((s) => s.id === id)!;
-      });
-      const nextBody: VaultBody = { ...change.body, rev: body.rev + 1, requires, slots };
-      const next = withSealedBody(keys, change.doc, nextBody);
-      const bytes = next.serialize();
-      const commit = (etag: string) => {
-        this.#doc = next;
-        this.#etag = etag;
-        this.#body = parseVaultBody(encodeVaultBody(nextBody)); // a copy the caller can't reach
-      };
-      try {
-        const r = await this.store.putIfMatch(VAULT_JSON_KEY, bytes, this.#etag, JSON_TYPE);
-        return commit(r.etag);
-      } catch (e) {
-        if (!(e instanceof ConflictError)) throw e;
-        if (attempt >= MAX_UPDATE_ATTEMPTS) {
-          const mine = await ownWrite(this.store, bytes);
-          if (mine === undefined) throw e;
-          return commit(mine);
-        }
+      const resending = sent !== undefined;
+      if (!sent) {
+        const change = apply(this.#doc, structuredClone(this.#openBody()));
+        if (!change) return;
+        sent = this.#nextVersion(change);
       }
-      const latest = await readVaultJson(this.store);
-      if (latest.body.equals(bytes)) return commit(latest.etag); // ours landed; response lost
-      const doc = VaultDocument.parse(latest.body);
-      checkSameVault(this.anchor, doc);
-      // Opening the body also proves the document is for our vault key, before we write into it.
-      const latestBody = openBody(this.keys, doc);
-      checkNotRolledBack(this.anchor, doc, latestBody);
-      this.#doc = doc;
-      this.#etag = latest.etag;
-      this.#body = latestBody;
+      let failure: unknown;
+      try {
+        const { etag } = await this.store.putIfMatch(
+          VAULT_JSON_KEY,
+          sent.bytes,
+          this.#etag,
+          JSON_TYPE,
+        );
+        return this.#adopt(sent.doc, etag, sent.body);
+      } catch (e) {
+        if (e instanceof RequestRefusedError && !resending) throw e;
+        failure = e;
+      }
+      // It may have landed all the same: its response may be lost, and a retry by the store then
+      // fails its own condition. Only vault.json can tell.
+      const unknown = (cause: unknown) =>
+        new OutcomeUnknownError("can't tell whether the change to vault.json was saved", { cause });
+      if (!this.#keys) throw unknown(failure); // locked meanwhile, so the body can't be opened
+      let latest: { doc: VaultDocument; body: VaultBody; etag: string };
+      try {
+        latest = await this.#readLatest();
+      } catch (e) {
+        // A document that fails a check is worth reporting as that. Failing to read one is not.
+        if (
+          e instanceof RollbackError ||
+          e instanceof UnsupportedError ||
+          e instanceof NotFoundError
+        )
+          throw e;
+        if (e instanceof AuthError && !this.locked) throw e;
+        throw unknown(e);
+      }
+      const unchanged = latest.etag === this.#etag;
+      const landed = descendsFrom(
+        latest.doc,
+        latest.body,
+        sent.body.rev,
+        toHex(bodyHashOf(sent.doc)),
+      );
+      this.#adopt(latest.doc, latest.etag, latest.body);
+      if (landed) return;
+      if (attempt >= MAX_UPDATE_ATTEMPTS) throw unchanged ? unknown(failure) : failure;
+      // Once the document has changed, what was sent can't land any more. Start over on the new one.
+      if (!unchanged) sent = undefined;
     }
   }
 
-  /** Zeroes the VK and subkeys. The object is unusable afterwards. */
+  /** The current document after `change`, sealed, with everything core maintains brought up to date. */
+  #nextVersion(change: Change): { doc: VaultDocument; body: VaultBody; bytes: Buffer } {
+    const current = this.#openBody();
+    const known = [...current.slots, ...(change.added ? [change.added] : [])];
+    const body: VaultBody = {
+      ...change.body,
+      rev: current.rev + 1,
+      history: [bodyHashOf(this.#doc), ...current.history].slice(0, MAX_HISTORY),
+      requires: [...change.doc.requires],
+      // Records of slots that stay are copied, never made anew from the slot (spec §7.3).
+      slots: change.doc.keySlots.map(({ id }) => known.find((s) => s.id === id)!),
+    };
+    const encoded = encodeVaultBody(body);
+    try {
+      const doc = withSealedBody(this.keys, change.doc, body);
+      // Decoded again, so the caller of updateBody holds no reference into it.
+      return { doc, body: parseVaultBody(encoded), bytes: doc.serialize() };
+    } finally {
+      wipe(encoded);
+    }
+  }
+
+  /** Reads vault.json and makes every check before this session builds on it (spec §7.3, §7.5). */
+  async #readLatest(): Promise<{ doc: VaultDocument; body: VaultBody; etag: string }> {
+    const { body: bytes, etag } = await readVaultJson(this.store);
+    const doc = VaultDocument.parse(bytes);
+    checkSameVault(this.#anchor, doc);
+    // Opening the body also proves the document is for our vault key, before we write into it.
+    const body = openBody(this.keys, doc);
+    checkNotRolledBack(this.#anchor, doc, body);
+    return { doc, body, etag };
+  }
+
+  #adopt(doc: VaultDocument, etag: string, body: VaultBody): void {
+    this.#doc = doc;
+    this.#etag = etag;
+    this.#anchor = anchorOf(doc, body);
+    if (this.locked) wipeBody(body);
+    else this.#body = body;
+  }
+
+  /**
+   * Zeroes the VK, the subkeys and the private keys in the body. The object is unusable afterwards,
+   * apart from `anchor`. Copies handed out by `body` are the caller's.
+   */
   lock(): void {
     if (this.#keys) disposeSubkeys(this.#keys);
     this.#vk?.dispose();
+    if (this.#body) wipeBody(this.#body);
     this.#keys = null;
     this.#vk = null;
+    this.#body = null;
   }
+}
+
+function wipeBody(body: VaultBody): void {
+  for (const r of body.fileRequests) r.priv.fill(0);
 }

@@ -1,5 +1,5 @@
 {
-  "description": "CBOR items, in hex, that the profile in spec §3 accepts or rejects. Cases under bodies are decoded as a CBOR body, which must carry v = 1 (§14).",
+  "description": "CBOR items, in hex, that the profile in spec §3 accepts or rejects. Long ones are given as parts, a list of [hex, count]: each hex repeated count times, joined. Cases under bodies are decoded as a CBOR body, which must carry v = 1 (§14).",
   "accepted": [
     {
       "label": "0",
@@ -36,6 +36,27 @@
     {
       "label": "key of 23 bytes",
       "hex": "a177616161616161616161616161616161616161616161616100"
+    },
+    {
+      "label": "arrays 32 levels deep",
+      "hex": "8181818181818181818181818181818181818181818181818181818181818180"
+    },
+    {
+      "label": "maps 32 levels deep",
+      "hex": "a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a0"
+    },
+    {
+      "label": "array of 200000 items",
+      "parts": [
+        [
+          "9a00030d40",
+          1
+        ],
+        [
+          "00",
+          200000
+        ]
+      ]
     }
   ],
   "rejected": [
@@ -197,6 +218,30 @@
     {
       "label": "empty input",
       "hex": "",
+      "error": "FormatError"
+    },
+    {
+      "label": "arrays 33 levels deep",
+      "hex": "818181818181818181818181818181818181818181818181818181818181818180",
+      "error": "FormatError"
+    },
+    {
+      "label": "maps 33 levels deep",
+      "hex": "a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a16161a0",
+      "error": "FormatError"
+    },
+    {
+      "label": "arrays 100000 levels deep",
+      "parts": [
+        [
+          "81",
+          100000
+        ],
+        [
+          "80",
+          1
+        ]
+      ],
       "error": "FormatError"
     }
   ],

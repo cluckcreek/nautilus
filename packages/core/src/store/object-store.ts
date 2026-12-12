@@ -2,6 +2,10 @@
  * The only way the engine talks to storage. There is deliberately no unconditional put:
  * every object is created with If-None-Match (immutable objects) or replaced with If-Match
  * (vault.json only), as spec §7.4 and §13 require.
+ *
+ * A write that throws ConflictError or RequestRefusedError was not applied by this call, though an
+ * earlier attempt the store made may have been (ConflictError). Any other error leaves it open
+ * whether the write was applied, or still will be.
  */
 export interface ObjectInfo {
   key: string;

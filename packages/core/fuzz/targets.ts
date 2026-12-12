@@ -24,6 +24,7 @@ import {
   FormatError,
   fromB64u,
   fromHex,
+  isChunkType,
   MAX_PAYLOAD,
   openEnvelope,
   parsePassphraseKdf,
@@ -31,6 +32,7 @@ import {
   recoveryKeyToWords,
   SecretKey,
   sealEnvelope,
+  slotHash,
   toB64u,
   toHex,
   UnsupportedError,
@@ -66,9 +68,6 @@ export const FUZZ_CHUNK_ID_KEY = SecretKey.from(Buffer.alloc(32, 0x43));
 export const FUZZ_VAULT_ID = Buffer.alloc(16, 0x56);
 export const FUZZ_TYPES: readonly EnvelopeType[] = Object.values(EnvelopeType);
 const FUZZ_NAME = "fuzz/object";
-
-const isChunkType = (t: EnvelopeType) =>
-  t === EnvelopeType.DataChunk || t === EnvelopeType.TreePage;
 
 /** The binding name for an envelope of `type` holding `payload`; chunks are bound to its ID. */
 export function fuzzName(type: EnvelopeType, payload: Uint8Array): string {
@@ -209,6 +208,7 @@ export function vaultJson(data: Buffer): boolean {
   check(VaultDocument.parse(once).serialize().equals(once), "serialize is not stable");
 
   for (const slot of doc.keySlots) {
+    check(slotHash(slot).length === 32, "a slot can't be hashed");
     if (slot.type !== "passphrase") continue;
     const kdf = attempt(() => parsePassphraseKdf(slot));
     if (kdf) attempt(() => checkArgon2Params(kdf.value.params));

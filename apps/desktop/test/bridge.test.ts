@@ -61,6 +61,14 @@ describe("error explanations", () => {
     ).toContain("modified by something other");
     expect(explain(err("SlotReplacedError", "x"), "words")).toContain("another device");
     expect(explain(err("RollbackError", "x"), "passphrase")).toContain("older than the one");
+    expect(
+      explain(err("RollbackError", "vault.json has changed too often (…)"), "passphrase"),
+    ).toContain("can't check");
+    const unknown = err("OutcomeUnknownError", "x");
+    expect(explain(unknown, "newWords")).toContain("Keep both");
+    expect(explain(unknown, "create")).toContain("Keep this passphrase");
+    expect(explain(unknown, "other")).toContain("can't tell whether");
+    expect(explain(err("AuthError", "vault is locked"), "newWords")).toContain("has locked");
     expect(explain(err("Weird", "boom"), "other")).toBe("Something went wrong: boom");
   });
 });

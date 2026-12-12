@@ -25,12 +25,19 @@ export interface SlotRecord extends CborMap {
   id: string;
   type: string;
   created: number;
+  /** slotHash of the slot as its writer made it. Never recomputed when a slot is carried over. */
+  hash: Uint8Array;
 }
+
+/** How many earlier body hashes `history` holds at most (spec §7.5). */
+export const MAX_HISTORY = 64;
 
 export interface VaultBody extends CborMap {
   v: 1;
   /** Goes up by one with every write of vault.json (spec §7.5). */
   rev: number;
+  /** The body hashes of the revisions before this one, newest first (spec §7.5). */
+  history: Uint8Array[];
   /** Must equal the document's plaintext `requires`. */
   requires: string[];
   /** Must list the document's key slots, in order. */
@@ -44,6 +51,7 @@ export interface VaultBody extends CborMap {
 export const emptyVaultBody = (slots: SlotRecord[] = []): VaultBody => ({
   v: 1,
   rev: 1,
+  history: [],
   requires: [],
   slots,
   devices: [],
@@ -54,6 +62,13 @@ export function parseVaultBody(payload: Uint8Array): VaultBody {
   const m = decodeBody(payload, "vault body");
   const rev = uint(m, "rev");
   if (rev < 1) throw new FormatError("rev starts at 1");
+  const history = array(m, "history").map((h) => {
+    if (!(h instanceof Uint8Array) || h.length !== 32)
+      throw new FormatError("history must hold 32-byte hashes");
+    return h;
+  });
+  if (history.length !== Math.min(rev - 1, MAX_HISTORY))
+    throw new FormatError("history has the wrong length");
   const requires = array(m, "requires").map((r) => {
     if (typeof r !== "string") throw new FormatError("requires must hold text strings");
     return r;
@@ -63,6 +78,7 @@ export function parseVaultBody(payload: Uint8Array): VaultBody {
     tstr(s, "id");
     tstr(s, "type");
     uint(s, "created");
+    bstr(s, "hash", 32);
     return s as SlotRecord;
   });
   const devices = array(m, "devices").map((d, i) => {
@@ -85,7 +101,7 @@ export function parseVaultBody(payload: Uint8Array): VaultBody {
     return r as FileRequestRecord;
   });
   if (m.recoveryConfirmed !== undefined) tstr(m, "recoveryConfirmed");
-  return { ...m, v: 1, rev, requires, slots, devices, fileRequests };
+  return { ...m, v: 1, rev, history, requires, slots, devices, fileRequests };
 }
 
 export function encodeVaultBody(body: VaultBody): Buffer {

@@ -12,6 +12,7 @@ import {
   createVault,
   MemoryStore,
   openVault,
+  OutcomeUnknownError,
   VAULT_JSON_KEY,
   type DeviceRecord,
   type ObjectStore,
@@ -293,6 +294,54 @@ export const scenarios: Record<string, Scenario> = {
       const n = count(body, deviceFor(1));
       expect(n <= 1, `the device was added ${n} times`);
       if (outcomeOf(c, 1).status === "ok") expect(n === 1, "the device update was lost");
+    },
+  },
+
+  "replace-recovery-cancel": {
+    name: "replace-recovery-cancel",
+    description:
+      "A device replaces the recovery key and gives up if that fails; it is told which words work.",
+    clients: 2,
+    setup: baseVault,
+    async run({ store, ctx, client, report }) {
+      if (client === 1) return addDevice(store, ctx.pass as string, deviceFor(client));
+      const v = await (await openVault(store)).unlockWithPassphrase(ctx.pass as string);
+      try {
+        const pending = v.newRecoveryKey();
+        report({ newWords: pending.words });
+        try {
+          await pending.confirm(pending.words);
+          report({ works: "new" });
+        } catch (e) {
+          // From here until cancel returns, the user is told to keep both sets of words.
+          if (!(e instanceof OutcomeUnknownError)) report({ works: "old" });
+          const { replaced } = await pending.cancel();
+          report({ works: replaced ? "new" : "old" });
+        }
+      } finally {
+        v.lock();
+      }
+    },
+    async check(c) {
+      const said = Object.assign({}, ...outcomeOf(c, 0).reports) as Ctx;
+      const locked = await openVault(c.store);
+      const opens = async (words: unknown) => {
+        try {
+          (await locked.unlockWithRecoveryWords(words as string)).lock();
+          return true;
+        } catch (e) {
+          if (e instanceof AuthError) return false;
+          throw e;
+        }
+      };
+      const oldOpens = await opens(c.ctx.words);
+      if (said.newWords)
+        expect(oldOpens !== (await opens(said.newWords)), "not exactly one set of words opens it");
+      if (said.works)
+        expect(
+          oldOpens === (said.works === "old"),
+          `the user was told the ${said.works} words work, and they don't`,
+        );
     },
   },
 

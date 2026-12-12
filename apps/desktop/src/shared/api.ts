@@ -32,11 +32,12 @@ export const methods = {
   confirmRecovery: z.tuple([words]),
   unlockWithPassphrase: z.tuple([passphrase]),
   unlockWithRecoveryWords: z.tuple([words]),
-  /** The user says an older or different vault.json is expected: forget the one seen before. */
+  /** The user expected the vault.json that was just refused: let the next unlock open that one. */
   acceptVaultChange: z.tuple([]),
   newRecoveryKey: z.tuple([]),
   confirmNewRecoveryKey: z.tuple([words]),
-  discardNewRecoveryKey: z.tuple([]),
+  /** Gives up on a new recovery key, and finds out whether it had been saved after all. */
+  cancelNewRecoveryKey: z.tuple([]),
   lock: z.tuple([]),
 } as const;
 
@@ -46,9 +47,17 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 const _namesMatch: Same<Method, (typeof METHOD_NAMES)[number]> = true;
 void _namesMatch;
 
+/**
+ * What became of a new recovery key the user gave up on: the old one still works, the new one had
+ * replaced it already, or the vault locked before Nautilus could tell.
+ */
+export type CancelOutcome = "unchanged" | "replaced" | "unknown";
+
 export interface VaultInfo {
   vaultId: string;
   recoveryConfirmed: boolean;
+  /** Something other than Nautilus changed the key slot of this secret (spec §7.3). */
+  damaged: { passphrase: boolean; recovery: boolean };
   devices: { name: string; thisDevice: boolean }[];
 }
 
@@ -75,7 +84,7 @@ export interface Results {
   acceptVaultChange: void;
   newRecoveryKey: { recoveryWords: string };
   confirmNewRecoveryKey: AppState;
-  discardNewRecoveryKey: void;
+  cancelNewRecoveryKey: { outcome: CancelOutcome; state: AppState };
   lock: AppState;
 }
 

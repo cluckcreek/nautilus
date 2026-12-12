@@ -1,6 +1,8 @@
 import { FormatError, UnsupportedError } from "../errors.js";
+import { blake2b256 } from "../crypto/hash.js";
 import type { Argon2Params } from "../crypto/kdf.js";
-import { describeValue, fromB64u, toB64u } from "./encoding.js";
+import { cborEncode, MAX_KEY_BYTES, RESERVED_KEY } from "./cbor.js";
+import { describeValue, fromB64u, hasLoneSurrogate, toB64u } from "./encoding.js";
 
 /** Feature names this implementation understands in `requires` (spec §7.1). v1 defines none. */
 export const SUPPORTED_FEATURES: readonly string[] = [];
@@ -24,25 +26,34 @@ function checkDepth(root: unknown): void {
   }
 }
 
+/** A plain integer (spec §7): what every JSON reader and writer handles the same way. */
+const INTEGER = /^(?:0|-?[1-9][0-9]*)$/;
+
 /**
- * Rejects an object with a repeated key (spec §7). JSON.parse keeps the last value and other
- * parsers the first, so two readers could see different documents. `text` must already have
- * parsed as JSON, so this only has to follow strings and brackets.
+ * Enforces what spec §7 asks of the JSON text beyond RFC 8259, none of which JSON.parse checks:
+ * no repeated keys (it keeps the last value, other parsers the first), keys that CBOR can hold,
+ * no unpaired surrogates, and only integers that survive a rewrite. `text` must already have
+ * parsed as JSON, so this only has to follow strings, numbers and brackets.
  */
-function checkDuplicateKeys(text: string): void {
+function checkTokens(text: string): void {
   const stack: (Set<string> | null)[] = []; // the keys of each open object; null for an array
   let atKey = false;
   for (let i = 0; i < text.length; i++) {
-    switch (text[i]) {
+    const c = text[i]!;
+    switch (c) {
       case '"': {
         const start = i++;
         while (text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+        const value = JSON.parse(text.slice(start, i + 1)) as string; // "\u0061" is "a"
+        if (hasLoneSurrogate(value))
+          throw new FormatError("vault.json has text that is not valid Unicode");
         if (!atKey) break;
         atKey = false;
-        const key = JSON.parse(text.slice(start, i + 1)) as string; // "\u0061" is "a"
         const keys = stack[stack.length - 1]!;
-        if (keys.has(key)) throw new FormatError("vault.json repeats an object key");
-        keys.add(key);
+        if (keys.has(value)) throw new FormatError("vault.json repeats an object key");
+        if (value === RESERVED_KEY || Buffer.byteLength(value) >= MAX_KEY_BYTES)
+          throw new FormatError("vault.json has an object key that is reserved or too long");
+        keys.add(value);
         break;
       }
       case "{":
@@ -61,6 +72,14 @@ function checkDuplicateKeys(text: string): void {
       case ",":
         atKey = stack[stack.length - 1] !== null;
         break;
+      default:
+        if (c === "-" || (c >= "0" && c <= "9")) {
+          const start = i;
+          while (i + 1 < text.length && /[0-9.eE+-]/.test(text[i + 1]!)) i++;
+          const number = text.slice(start, i + 1);
+          if (!INTEGER.test(number) || !Number.isSafeInteger(Number(number)))
+            throw new FormatError("vault.json has a number that is not a plain integer");
+        }
     }
   }
 }
@@ -75,6 +94,12 @@ export interface KeySlotJson extends Json {
   type: string;
   wrappedKey: string;
 }
+
+/**
+ * The hash of everything in a slot, known field or not (spec §7.3). The body records it, so a slot
+ * changed by someone without the vault key is noticed even if nobody tries to unlock with it.
+ */
+export const slotHash = (slot: KeySlotJson): Buffer => blake2b256(cborEncode(slot));
 
 export interface PassphraseKdfJson extends Json {
   alg: string;
@@ -115,7 +140,7 @@ export class VaultDocument {
       throw new FormatError("vault.json is not valid JSON", { cause: e });
     }
     checkDepth(json);
-    checkDuplicateKeys(str);
+    checkTokens(str);
     if (!isObject(json)) throw new FormatError("vault.json must be a JSON object");
     if (json.format !== "nautilus-vault")
       throw new UnsupportedError("not a Nautilus vault (format field)");

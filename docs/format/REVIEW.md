@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                   |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`.                                         |
-| Reviewer(s)                | Reviews 1 and 2: Claude Opus 5.5 (AI model), which also wrote the fixes. Neither is the independent sign-off the M0 gate asks for.                                      |
-| Review dates               | Review 1: 2026-12-11. Review 2: 2026-12-12                                                                                                                              |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**, with 14 new findings (14–27), all open. Not signed off. |
+| Field                      | Value                                                                                                                                                                                    |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`.                                                          |
+| Reviewer(s)                | Reviews 1 and 2: Claude Opus 5.5 (AI model), which also wrote the fixes. Neither is the independent sign-off the M0 gate asks for.                                                       |
+| Review dates               | Review 1: 2026-12-11. Review 2: 2026-12-12                                                                                                                                               |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Not signed off. |
 
 ## Scope given to reviewers
 
@@ -44,7 +44,7 @@ specification gap. **Info** needs no change, but the authors should be aware of 
 | 12  | §15                         | The verifier is independent code but uses the same libraries as core. An independent cross-check passed (below)            | Info     | Fixed: `tools/format-vectors/crosscheck`, run in CI                                       |
 | 13  | `core` memory hygiene       | Minor key- and secret-handling nits                                                                                        | Info     | Fixed, or documented where inherent                                                       |
 
-The sections after "Resolutions", up to "Review 2", are Review 1 as written, and describe the spec
+The sections after "Resolutions (2026-12-12)", up to "Review 2", are Review 1 as written, and describe the spec
 and code before these changes. "Review 2" at the end checks the changes and adds findings 14 to 27.
 
 ### Resolutions (2026-12-12)
@@ -440,22 +440,59 @@ temporary and are not in the repository.
 Severities are as defined above. "Format" says whether the fix changes what is stored or what
 readers must accept, and so has to land before the freeze.
 
-| #   | Section                       | Finding                                                                                      | Severity | Format | Resolution |
-| --- | ----------------------------- | -------------------------------------------------------------------------------------------- | -------- | ------ | ---------- |
-| 14  | §5.2, §7.3, §14.2             | Anyone with the meta key can forge `vault.json`, so a removed member can undo their removal  | Medium   | Yes    | Open       |
-| 15  | §6.1, §8.2, §12               | A pack's size gives away exactly how many records it holds                                   | Medium   | Yes    | Open       |
-| 16  | §7.5; `vault.ts`              | A rollback goes unnoticed once another device has written on top of it                       | Medium   | Yes    | Open       |
-| 17  | §7.3; `vault.ts`              | The body doesn't cover slot contents: a ruined recovery slot still shows as confirmed        | Medium   | Yes    | Open       |
-| 18  | §7.4; `vault.ts`, desktop app | A slot replacement that landed but reported an error leaves the user trusting dead words     | Medium   | No     | Open       |
-| 19  | §2, §12                       | Deduplication lets an adversary who can plant a file test whether the vault already holds it | Low      | No     | Open       |
-| 20  | §6.2; `zstd.ts`               | Core skips the zstd window limit when a frame declares its content size                      | Low      | No     | Open       |
-| 21  | §6.3, §9                      | A file's chunk list must fit in one tree page, which limits files to about 120 GiB           | Medium   | Yes    | Open       |
-| 22  | §8.1                          | The chunker isn't specified well enough for two writers to cut the same chunks               | Low      | No     | Open       |
-| 23  | §2, §8.2; verifier            | Bytes inserted between a pack's last record and its trailer are accepted                     | Low      | Yes    | Open       |
-| 24  | §3; `cbor.ts`                 | CBOR has no nesting limit, and core fails on valid arrays of more than about 125 000 items   | Low      | Yes    | Open       |
-| 25  | §7.1; `vault-document.ts`     | Core changes numbers in unknown `vault.json` fields when it rewrites the file                | Low      | Yes    | Open       |
-| 26  | §9, §15; verifier             | The verifier and the cross-check accept malformed tree entries                               | Low      | No     | Open       |
-| 27  | Several                       | Smaller points                                                                               | Info     | No     | Open       |
+| #   | Section                       | Finding                                                                                      | Severity | Format | Resolution                 |
+| --- | ----------------------------- | -------------------------------------------------------------------------------------------- | -------- | ------ | -------------------------- |
+| 14  | §5.2, §7.3, §14.2             | Anyone with the meta key can forge `vault.json`, so a removed member can undo their removal  | Medium   | Yes    | Fixed (§5.2, §7.3, §14.2)  |
+| 15  | §6.1, §8.2, §12               | A pack's size gives away exactly how many records it holds                                   | Medium   | Yes    | Fixed (§6.1)               |
+| 16  | §7.5; `vault.ts`              | A rollback goes unnoticed once another device has written on top of it                       | Medium   | Yes    | Fixed (§7.5)               |
+| 17  | §7.3; `vault.ts`              | The body doesn't cover slot contents: a ruined recovery slot still shows as confirmed        | Medium   | Yes    | Fixed (§7.3)               |
+| 18  | §7.4; `vault.ts`, desktop app | A slot replacement that landed but reported an error leaves the user trusting dead words     | Medium   | No     | Fixed (§7.4)               |
+| 19  | §2, §12                       | Deduplication lets an adversary who can plant a file test whether the vault already holds it | Low      | No     | Documented (§2, §8.1, §12) |
+| 20  | §6.2; `zstd.ts`               | Core skips the zstd window limit when a frame declares its content size                      | Low      | No     | Fixed (§6.2)               |
+| 21  | §6.3, §9                      | A file's chunk list must fit in one tree page, which limits files to about 120 GiB           | Medium   | Yes    | Fixed (§6.3, §9.1, §11.1)  |
+| 22  | §8.1                          | The chunker isn't specified well enough for two writers to cut the same chunks               | Low      | No     | Fixed (§8.1)               |
+| 23  | §2, §8.2; verifier            | Bytes inserted between a pack's last record and its trailer are accepted                     | Low      | Yes    | Fixed (§2, §8.2)           |
+| 24  | §3; `cbor.ts`                 | CBOR has no nesting limit, and core fails on valid arrays of more than about 125 000 items   | Low      | Yes    | Fixed (§3)                 |
+| 25  | §7.1; `vault-document.ts`     | Core changes numbers in unknown `vault.json` fields when it rewrites the file                | Low      | Yes    | Fixed (§7)                 |
+| 26  | §9, §15; verifier             | The verifier and the cross-check accept malformed tree entries                               | Low      | No     | Fixed (§9)                 |
+| 27  | Several                       | Smaller points                                                                               | Info     | No     | Fixed                      |
+
+### Resolutions of Review 2 (2026-12-12)
+
+Again changed by Claude Opus 5.5, so again new work for a later reviewer to check. v1 is changed in
+place once more, and vaults made by earlier development builds no longer open.
+
+14. Type `0x02` has its own subkey, `nautilus/v1/body`. §14.2 says members never get it, and that a
+    device may use old keys for up to 5 minutes, or longer if it is shown an old file.
+15. The 40 bytes of nonce and tag count towards the padded length, so every record is a multiple of
+    1024 bytes. The verifier checks that for the vector pack.
+16. `history` holds the hashes of the last 64 bodies. A device refuses a document whose history
+    doesn't contain the body it last saw, and asks the user when the history doesn't reach back far
+    enough.
+17. `slot-ref` has a hash of the whole slot, as deterministic CBOR. A damaged slot doesn't stop the
+    vault from opening, but is never counted as confirmed. The app says which secret is affected and
+    offers a new recovery key. It can't change the passphrase yet, so for that it only warns.
+18. After any failure that doesn't prove a refusal, core re-reads `vault.json` and sends the same
+    bytes again. If it still can't tell, it throws `OutcomeUnknownError`. Cancelling a new recovery
+    key first finds out which words work, or lands a write that the lost one can't follow. The app
+    tells the user to keep both sets until then. `history` also shows when a lost write had landed
+    and another device has written since, so changes are no longer applied twice. The crash harness
+    has a scenario for giving up, and a new fault: a request that arrives late.
+19. §12 lists it, and §8.1 lets writers store content again instead of deduplicating. The app has no
+    setting for that yet.
+20. Core reads the window from the frame header. There are vectors with and without a content size.
+21. Files of more than 4096 chunks use `chunkLists`, which name chunks of the new type `0x12`.
+22. §8.1 gives the chunker as pseudocode, with vectors of cut points that three implementations
+    agree on. Core still has no chunker until M1. Its design against ePrint 2025/558 remains to be
+    reviewed then.
+23. Records must fill the pack up to its trailer, and a pack needs at least one.
+24. At most 32 levels. Core checks values before it encodes them, too, so it can't write what readers
+    must reject.
+25. Only plain integers. Because slots are hashed as CBOR, §7 also rules out long object keys,
+    `__proto__` and unpaired surrogates in `vault.json`.
+26. Both readers check every field, with 28 new rejected trees and 23 new rejected bodies.
+27. All seven points. Updates of one `UnlockedVault` now run one at a time, and the core process sends
+    its newest anchor with every reply, failed ones included.
 
 ### 14. A removed member can forge vault.json (Medium)
 

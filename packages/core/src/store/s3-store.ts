@@ -8,7 +8,13 @@ import {
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
-import { ConflictError, FormatError, NautilusError, NotFoundError } from "../errors.js";
+import {
+  ConflictError,
+  FormatError,
+  NautilusError,
+  NotFoundError,
+  RequestRefusedError,
+} from "../errors.js";
 import {
   OCTET_STREAM,
   type GetOptions,
@@ -43,7 +49,7 @@ export interface S3StoreOptions {
 interface AwsError {
   name?: string;
   Code?: string;
-  $metadata?: { httpStatusCode?: number };
+  $metadata?: { httpStatusCode?: number; attempts?: number };
 }
 
 function status(e: unknown): number | undefined {
@@ -61,7 +67,11 @@ function mapError(e: unknown, key: string): never {
   }
   if (s === 404 || code === "NoSuchKey" || code === "NotFound")
     throw new NotFoundError(`no such key: ${key}`, { cause: e });
-  throw new NautilusError(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
+  // A 4xx answer to the only attempt proves nothing was written. After an SDK retry it doesn't:
+  // an earlier attempt may have landed. 408 and 429 ask to try again, so they prove nothing either.
+  const refused = s !== undefined && s >= 400 && s < 500 && s !== 408 && s !== 429 && s !== 409;
+  const E = refused && err.$metadata?.attempts === 1 ? RequestRefusedError : NautilusError;
+  throw new E(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
 }
 
 /** ObjectStore over Amazon S3 (AWS SDK v3). Single-part PUTs; multipart arrives with packs in M1. */

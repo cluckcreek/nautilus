@@ -12,7 +12,7 @@ export const METHOD_NAMES = [
   "acceptVaultChange",
   "newRecoveryKey",
   "confirmNewRecoveryKey",
-  "discardNewRecoveryKey",
+  "cancelNewRecoveryKey",
   "lock",
 ] as const;
 

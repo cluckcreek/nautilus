@@ -40,13 +40,14 @@ export {
 export { recoveryKeyToWords, wordsToRecoveryKey } from "./crypto/recovery.js";
 export { generateDeviceKeyPair, devicePublicKey, type DeviceKeyPair } from "./crypto/device.js";
 
-export { cborDecode, cborEncode, decodeBody, type CborMap } from "./format/cbor.js";
+export { cborDecode, cborEncode, decodeBody, MAX_CBOR_DEPTH, type CborMap } from "./format/cbor.js";
 export { fromB64u, toB64u, fromHex, toHex } from "./format/encoding.js";
 export {
   EnvelopeType,
   ENVELOPE_VERSION,
   MAX_PAYLOAD,
   MIN_ENVELOPE,
+  isChunkType,
   openEnvelope,
   openRecord,
   paddedLength,
@@ -63,12 +64,14 @@ export {
   MAX_SLOTS_PER_TYPE,
   parsePassphraseKdf,
   SUPPORTED_FEATURES,
+  slotHash,
   type KeySlotJson,
 } from "./format/vault-document.js";
 export {
   emptyVaultBody,
   encodeVaultBody,
   parseVaultBody,
+  MAX_HISTORY,
   type DeviceRecord,
   type FileRequestRecord,
   type SlotRecord,

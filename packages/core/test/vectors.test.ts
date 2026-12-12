@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import {
   argon2id,
+  blake2b256,
   cborDecode,
   checkArgon2Params,
   chunkBindingName,
@@ -37,6 +38,7 @@ describe("primitives.json", () => {
     expect(hex(keys.chunkId.bytes)).toBe(prim.subkeys.chunkId);
     expect(hex(keys.chunker.bytes)).toBe(prim.subkeys.chunker);
     expect(hex(keys.meta.bytes)).toBe(prim.subkeys.meta);
+    expect(hex(keys.body.bytes)).toBe(prim.subkeys.body);
     expect(hex(keys.localDb.bytes)).toBe(prim.subkeys.localDb);
   });
 
@@ -98,7 +100,11 @@ describe("primitives.json, rules", () => {
 
 describe("cbor.json", () => {
   const v = vector("cbor.json");
-  const bytes = (c: Json) => Buffer.from(c.hex, "hex");
+  const bytes = (c: Json) =>
+    Buffer.from(
+      c.parts ? c.parts.map(([h, n]: [string, number]) => h.repeat(n)).join("") : c.hex,
+      "hex",
+    );
   it.each<[unknown, Json]>(v.accepted.map((c: Json) => [c.label, c]))("accepts %s", (_l, c) => {
     expect(() => cborDecode(bytes(c))).not.toThrow();
   });
@@ -190,6 +196,7 @@ describe("vault.json", () => {
           ? locked.unlockWithPassphrase(inputs.passphrase)
           : locked.unlockWithRecoveryWords(inputs.recoveryWords));
         expect(hex(v.keys.meta.bytes)).toBe(prim.subkeys.meta);
+        expect(v.damagedSlots.map((s) => s.id)).toEqual(c.damaged);
       });
       expect(got).toBe(c.error ?? "none");
     },
@@ -199,6 +206,7 @@ describe("vault.json", () => {
     const store = seeded();
     const v = await (await openVault(store)).unlockWithPassphrase(inputs.passphrase);
     const before = v.body;
+    const oldBody: string = JSON.parse(vectorText("vault.json")).body;
     await v.changePassphrase("a new passphrase", {
       kdf: { opslimit: 2, memlimit: 64 * 1024 * 1024 },
     });
@@ -216,11 +224,18 @@ describe("vault.json", () => {
     expect(v.body).toEqual({
       ...before,
       rev: before.rev + 1,
+      history: [new Uint8Array(blake2b256(Buffer.from(oldBody, "base64url"))), ...before.history],
       slots: [
-        { id: after.keySlots[0].id, type: "passphrase", created: expect.any(Number) },
+        {
+          id: after.keySlots[0].id,
+          type: "passphrase",
+          created: expect.any(Number),
+          hash: expect.any(Uint8Array),
+        },
         ...before.slots.slice(1),
       ],
     });
+    expect(v.damagedSlots).toEqual([]);
 
     const locked = await openVault(store);
     expect(await errorName(() => locked.unlockWithPassphrase(inputs.passphrase))).toBe("AuthError");

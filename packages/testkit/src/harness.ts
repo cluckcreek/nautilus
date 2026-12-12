@@ -41,6 +41,7 @@ const CRASHES: FaultKind[] = ["crash-before", "crash-after"];
 const OTHERS: FaultKind[] = [
   "fail-before",
   "fail-after",
+  "fail-late",
   "conflict-after",
   "truncate-read",
   "delay",
@@ -55,6 +56,7 @@ const TYPED = new Set([
   "ConflictError",
   "SlotReplacedError",
   "VaultExistsError",
+  "OutcomeUnknownError",
   "InjectedFailure",
 ]);
 const PROCESS_TIMEOUT_MS = 120_000;
@@ -119,6 +121,7 @@ async function execute(s: Scenario, mode: Mode, plan: FaultPlan): Promise<RunRes
   const outcomes = await (mode === "process"
     ? runProcesses(s, ctx, injector)
     : runInProcess(s, ctx, injector));
+  await injector.settled();
   const result: RunResult = {
     scenario: s.name,
     seed: 0,

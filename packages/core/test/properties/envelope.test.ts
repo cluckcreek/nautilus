@@ -10,6 +10,7 @@ import {
   deriveSubkeys,
   EnvelopeType,
   FormatError,
+  isChunkType,
   MAX_PAYLOAD,
   MIN_ENVELOPE,
   openEnvelope,
@@ -25,7 +26,7 @@ import { envelope, envelopePlaintext, FUZZ_TYPES, isTypedError } from "../../fuz
 const keys = deriveSubkeys(SecretKey.random());
 const otherKey = SecretKey.random();
 const vaultId = randomBytes(16);
-const isChunk = (t: EnvelopeType) => t === EnvelopeType.DataChunk || t === EnvelopeType.TreePage;
+const isChunk = isChunkType;
 const HEADER = 2;
 
 const type = fc.constantFrom(...FUZZ_TYPES);
@@ -96,7 +97,8 @@ describe("envelope properties", () => {
         const { env, opts } = seal(c);
         expect(openEnvelope(env, opts).equals(Buffer.from(c.payload))).toBe(true);
         const padded = env.length - HEADER - 24 - 16;
-        expect(padded % (c.type === EnvelopeType.KeySlot ? 64 : 1024)).toBe(0);
+        if (c.type === EnvelopeType.KeySlot) expect(padded).toBe(64);
+        else expect((env.length - HEADER) % 1024).toBe(0);
         expect(padded).toBeLessThanOrEqual(paddedLength(c.type, c.payload.length + 2));
       }),
     );

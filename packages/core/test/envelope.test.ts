@@ -45,7 +45,7 @@ describe("sealEnvelope / openEnvelope", () => {
       name,
       payload: randomBytes(10),
     });
-    expect((meta.length - 42) % 1024).toBe(0);
+    expect(meta.length).toBe(2 + 1024);
     const payload = randomBytes(10);
     const id = chunkId(keys.chunkId, EnvelopeType.DataChunk, payload);
     const chunk = sealEnvelope({
@@ -55,7 +55,7 @@ describe("sealEnvelope / openEnvelope", () => {
       name: chunkBindingName(id),
       payload,
     });
-    expect(chunk.length - 42).toBe(1024);
+    expect(chunk.length).toBe(2 + 1024);
     const big = randomBytes(1_000_000);
     const name2 = chunkBindingName(chunkId(keys.chunkId, EnvelopeType.DataChunk, big));
     const c2 = sealEnvelope({
@@ -65,7 +65,7 @@ describe("sealEnvelope / openEnvelope", () => {
       name: name2,
       payload: big,
     });
-    expect((c2.length - 42) % 16384).toBe(0); // 2^(19 - 5)
+    expect((c2.length - 2) % 16384).toBe(0); // 2^(19 - 5), nonce and tag included
     expect(
       openEnvelope(c2, {
         expectedType: EnvelopeType.DataChunk,
@@ -110,12 +110,23 @@ describe("sealEnvelope / openEnvelope", () => {
     expect(await errorName(() => withPadding(15 * 8192 - 1, 8193))).toBe("FormatError");
   });
 
+  it("makes every record a multiple of 1 KiB, so a pack's size doesn't count them (spec §6.1)", () => {
+    for (const type of [EnvelopeType.DataChunk, EnvelopeType.TreePage, EnvelopeType.ChunkList]) {
+      for (const n of [0, 1, 983, 984, 985, 5000, 32_728, 40_000, 300_001]) {
+        const payload = randomBytes(n);
+        const name = chunkBindingName(chunkId(keys.chunkId, type, payload));
+        const record = sealRecord({ type, payload, key: keys.meta, vaultId, name });
+        expect(record.length % 1024).toBe(0);
+      }
+    }
+  });
+
   it("stores chunks in packs without a header, and authenticates their type (spec §8.2)", async () => {
     const payload = randomBytes(100);
     const id = chunkBindingName(chunkId(keys.chunkId, EnvelopeType.TreePage, payload));
     const o = { key: keys.meta, vaultId, name: id };
     const record = sealRecord({ type: EnvelopeType.TreePage, payload, ...o });
-    expect(record.length).toBe(24 + 1024 + 16);
+    expect(record.length).toBe(1024); // nonce and tag included
     const opts = { ...o, chunkIdKey: keys.chunkId };
     expect(openRecord(record, { expectedType: EnvelopeType.TreePage, ...opts })).toEqual(payload);
     expect(

@@ -7,12 +7,14 @@
       "chunkId": "nautilus/v1/chunk-id",
       "chunker": "nautilus/v1/chunker",
       "meta": "nautilus/v1/meta",
+      "body": "nautilus/v1/body",
       "localDb": "nautilus/v1/local-db"
     },
     "data": "7b2d5c2c398f9fdf9ea87ccf2f77963e5a01b62ee45f9e59bc5f0d761b0f03ae",
     "chunkId": "066ebf0331b9c9165b61edbaccf9229b438d12ead48a54e65e01670f7f85aeee",
     "chunker": "bafbca7a73bd69f1beb6d89728b94f707b389eef055d244ebfc9581c500b4710",
     "meta": "54c3a5680438b0073431b0d6a984258aa19464d847504c70aec23f08f921d211",
+    "body": "13650d9606c110acd1051876a6689ebed0978c112a3fca8db36212516f05e996",
     "localDb": "f6e75078e2638f18100e8834442977d99234e18c8867c80ba49ac7f7b2b0bc44"
   },
   "recovery": {
@@ -120,87 +122,97 @@
     {
       "type": 16,
       "unpadded": 2,
-      "padded": 1024
+      "padded": 984
     },
     {
       "type": 16,
-      "unpadded": 1023,
-      "padded": 1024
+      "unpadded": 984,
+      "padded": 984
+    },
+    {
+      "type": 16,
+      "unpadded": 985,
+      "padded": 2008
     },
     {
       "type": 16,
       "unpadded": 1024,
-      "padded": 1024
+      "padded": 2008
     },
     {
       "type": 16,
-      "unpadded": 1025,
-      "padded": 2048
+      "unpadded": 2008,
+      "padded": 2008
     },
     {
       "type": 16,
-      "unpadded": 2048,
-      "padded": 2048
+      "unpadded": 2009,
+      "padded": 3032
     },
     {
       "type": 16,
-      "unpadded": 16383,
-      "padded": 16384
+      "unpadded": 16344,
+      "padded": 16344
     },
     {
       "type": 16,
-      "unpadded": 16384,
-      "padded": 16384
+      "unpadded": 16345,
+      "padded": 17368
     },
     {
       "type": 16,
-      "unpadded": 16385,
-      "padded": 17408
+      "unpadded": 32728,
+      "padded": 32728
     },
     {
       "type": 16,
-      "unpadded": 32768,
-      "padded": 32768
+      "unpadded": 32729,
+      "padded": 34776
     },
     {
       "type": 16,
-      "unpadded": 32769,
-      "padded": 34816
+      "unpadded": 34776,
+      "padded": 34776
     },
     {
       "type": 16,
-      "unpadded": 65536,
-      "padded": 65536
+      "unpadded": 34777,
+      "padded": 36824
     },
     {
       "type": 16,
-      "unpadded": 65537,
-      "padded": 67584
+      "unpadded": 65496,
+      "padded": 65496
+    },
+    {
+      "type": 16,
+      "unpadded": 65497,
+      "padded": 67544
     },
     {
       "type": 16,
       "unpadded": 262145,
-      "padded": 270336
+      "padded": 270296
     },
     {
       "type": 16,
-      "unpadded": 1048576,
-      "padded": 1048576
+      "unpadded": 1048536,
+      "padded": 1048536
     },
     {
       "type": 16,
-      "unpadded": 1048577,
-      "padded": 1081344
+      "unpadded": 1048537,
+      "padded": 1081304
     },
     {
       "type": 16,
       "unpadded": 1234567,
-      "padded": 1245184
+      "padded": 1245144
     },
     {
       "type": 16,
       "unpadded": 8388610,
-      "padded": 8650752
+      "padded": 8650712
     }
   ],
   "gearTable": {
@@ -464,6 +476,63 @@
       "8a1f9e7719242e7e"
     ]
   },
+  "cutPoints": {
+    "description": "Chunk ends for a file, under the gear table above. With seed, the file is HASH(seed ‖ u32(0)) ‖ HASH(seed ‖ u32(1)) ‖ … cut to length, unkeyed. With byte, it is that byte repeated.",
+    "cases": [
+      {
+        "label": "empty file",
+        "length": 0,
+        "seed": "d0c3ebbce49e029892e2355a2eed1bf3",
+        "cuts": []
+      },
+      {
+        "label": "one byte",
+        "length": 1,
+        "seed": "d0c3ebbce49e029892e2355a2eed1bf3",
+        "cuts": [
+          1
+        ]
+      },
+      {
+        "label": "exactly the minimum",
+        "length": 262144,
+        "seed": "d0c3ebbce49e029892e2355a2eed1bf3",
+        "cuts": [
+          262144
+        ]
+      },
+      {
+        "label": "one byte over the minimum",
+        "length": 262145,
+        "seed": "d0c3ebbce49e029892e2355a2eed1bf3",
+        "cuts": [
+          262145
+        ]
+      },
+      {
+        "label": "6 MB of random data",
+        "length": 6000000,
+        "seed": "d0c3ebbce49e029892e2355a2eed1bf3",
+        "cuts": [
+          297148,
+          1960697,
+          3040393,
+          4096403,
+          5159133,
+          6000000
+        ]
+      },
+      {
+        "label": "constant data: never cut before the maximum",
+        "byte": 97,
+        "length": 8388609,
+        "cuts": [
+          8388608,
+          8388609
+        ]
+      }
+    ]
+  },
   "chunkIds": [
     {
       "key": "066ebf0331b9c9165b61edbaccf9229b438d12ead48a54e65e01670f7f85aeee",
@@ -476,6 +545,12 @@
       "type": 17,
       "payload": "a261760167656e747269657380",
       "id": "ab40b61cbdf89d22b15c4a1b5466b3d0e13ebc9bc7f8e9ef2c14888ba565ed2f"
+    },
+    {
+      "key": "066ebf0331b9c9165b61edbaccf9229b438d12ead48a54e65e01670f7f85aeee",
+      "type": 18,
+      "payload": "a261760167656e747269657380",
+      "id": "25c79688b2c79645a19f160e8c9b9d70b6cb56c1febcc0baa7e2fff6f9f867d8"
     }
   ]
 }

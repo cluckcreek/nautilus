@@ -6,7 +6,7 @@ three. This reader is written from docs/format/v1.md alone, using:
 
   BLAKE2b, SHA-256, HMAC (for HKDF)   Python's hashlib and hmac
   ChaCha20-Poly1305, Argon2id         OpenSSL, through pyca/cryptography
-  HChaCha20, CBOR, padding            written out below
+  HChaCha20, CBOR, padding, chunker   written out below
   BIP-39 word list                    Trezor's mnemonic package
   zstd                                python-zstandard (libzstd again: the one shared dependency)
 
@@ -126,6 +126,7 @@ def subkeys(vk):
         "chunkId": "chunk-id",
         "chunker": "chunker",
         "meta": "meta",
+        "body": "body",
         "localDb": "local-db",
     }
     return {k: hkdf(vk, f"nautilus/v1/{v}") for k, v in names.items()}
@@ -133,6 +134,23 @@ def subkeys(vk):
 
 def chunk_id(key, type_, payload):
     return blake2b(bytes([type_]) + payload, key)
+
+
+def cut_points(gear, data):
+    cuts, start = [], 0
+    while start < len(data):
+        size = len(data) - start
+        cut = min(size, 8 << 20)
+        if size > 256 << 10:
+            h = 0
+            for i in range(256 << 10, cut):
+                h = (2 * h + gear[data[start + i]]) & 0xFFFFFFFFFFFFFFFF
+                if h >> (64 - (22 if i < MIB else 18)) == 0:
+                    cut = i + 1
+                    break
+        start += cut
+        cuts.append(start)
+    return cuts
 
 
 # ---------- encodings (spec §3) ----------
@@ -165,7 +183,7 @@ def cbor(data):
         need(n >= (24 if size == 1 else 1 << (4 * size)), "CBOR not shortest form")
         return n
 
-    def item():
+    def item(level):
         first = take(1)[0]
         major, info = first >> 5, first & 31
         if major == 7:
@@ -184,21 +202,22 @@ def cbor(data):
                 return take(n).decode("utf-8")
             except UnicodeDecodeError:
                 raise FormatError("CBOR text is not UTF-8") from None
+        need(level <= 32, "CBOR nested too deeply")
         if major == 4:
-            return [item() for _ in range(n)]
+            return [item(level + 1) for _ in range(n)]
         out, previous = {}, b""
         for _ in range(n):
             start = pos
-            key = item()
+            key = item(level + 1)
             encoded = data[start:pos]
             need(isinstance(key, str) and len(key.encode()) < 24, "CBOR map key")
             need(key != "__proto__", "CBOR reserved key")
             need(encoded > previous, "CBOR keys out of order or repeated")
             previous = encoded
-            out[key] = item()
+            out[key] = item(level + 1)
         return out
 
-    value = item()
+    value = item(1)
     need(pos == len(data), "CBOR trailing bytes")
     return value
 
@@ -211,6 +230,28 @@ def cbor_body(data):
     return value
 
 
+def to_cbor(x):
+    """Deterministic CBOR of a JSON value (spec §7.3, slot hash)."""
+
+    def head(major, n):
+        if n < 24:
+            return bytes([major << 5 | n])
+        size = next(s for s in (0, 1, 2, 3) if n < 1 << (8 << s))
+        return bytes([major << 5 | 24 + size]) + n.to_bytes(1 << size, "big")
+
+    if x is None or isinstance(x, bool):
+        return {False: b"\xf4", True: b"\xf5", None: b"\xf6"}[x]
+    if isinstance(x, int):
+        return head(0, x) if x >= 0 else head(1, -1 - x)
+    if isinstance(x, str):
+        return head(3, len(x.encode())) + x.encode()
+    if isinstance(x, list):
+        return head(4, len(x)) + b"".join(map(to_cbor, x))
+    return head(5, len(x)) + b"".join(
+        k + v for k, v in sorted((to_cbor(k), to_cbor(v)) for k, v in x.items())
+    )
+
+
 # ---------- envelopes (spec §6) ----------
 
 MAX_PAYLOAD = {
@@ -218,6 +259,7 @@ MAX_PAYLOAD = {
     0x02: MIB,
     0x10: 8 * MIB,
     0x11: 4 * MIB,
+    0x12: 4 * MIB,
     0x20: 16 * MIB,
     0x30: 64 * MIB,
     0x40: MIB,
@@ -229,12 +271,13 @@ MAX_PAYLOAD = {
 
 
 def padded_length(type_, n):
-    g = 64
-    if type_ != 0x01:
-        e = n.bit_length() - 1
-        s = e.bit_length()
-        g = max(1024, 1 << max(0, e - s))
-    return -(-n // g) * g
+    if type_ == 0x01:
+        return -(-n // 64) * 64
+    n += 40  # nonce and tag
+    e = n.bit_length() - 1
+    s = e.bit_length()
+    g = max(1024, 1 << max(0, e - s))
+    return -(-n // g) * g - 40
 
 
 def unzstd(body, limit):
@@ -272,7 +315,7 @@ def open_envelope(env, expected, key, vault_id, name, chunk_id_key=None):
     if framed[0]:
         payload = unzstd(payload, MAX_PAYLOAD[expected])
     need(len(payload) <= MAX_PAYLOAD[expected], "payload too long")
-    if expected in (0x10, 0x11) and f"chunk/{chunk_id(chunk_id_key, expected, payload).hex()}" != name:
+    if expected in (0x10, 0x11, 0x12) and f"chunk/{chunk_id(chunk_id_key, expected, payload).hex()}" != name:
         raise AuthError("chunk ID mismatch")
     return payload
 
@@ -288,19 +331,33 @@ def parse_json(data):
         raise FormatError("not UTF-8") from None
     need(not text.startswith("﻿"), "byte order mark")
 
+    def encodable(x):
+        try:
+            return x.encode("utf-8")
+        except UnicodeEncodeError:
+            raise FormatError("unpaired surrogate") from None
+
     def unique(pairs):
         need(len({k for k, _ in pairs}) == len(pairs), "repeated key")
+        for k, _ in pairs:
+            need(len(encodable(k)) < 24 and k != "__proto__", "object key")
         return dict(pairs)
+
+    def integer(text):
+        need(text != "-0" and abs(int(text)) <= 2**53 - 1, "JSON integer")
+        return int(text)
 
     def constant(_):
         raise FormatError("not JSON")
 
     try:
-        doc = json.loads(text, object_pairs_hook=unique, parse_constant=constant)
+        doc = json.loads(text, object_pairs_hook=unique, parse_constant=constant, parse_float=constant, parse_int=integer)
     except ValueError:
         raise FormatError("not JSON") from None
 
     def depth(x):
+        if isinstance(x, str):
+            encodable(x)
         children = x.values() if isinstance(x, dict) else x if isinstance(x, list) else None
         return 0 if children is None else 1 + max(map(depth, children), default=0)
 
@@ -358,14 +415,47 @@ def unlock(doc, how, secret):
     )
 
 
+def raw(x, size):
+    need(isinstance(x, bytes) and len(x) == size, f"expected {size} bytes")
+
+
+def text(x):
+    need(isinstance(x, str), "expected text")
+
+
+def uint(x):
+    need(is_int(x) and x >= 0, "expected an unsigned integer")
+
+
+def record(x):
+    need(isinstance(x, dict), "expected a map")
+
+
+def list_of(x, check_item):
+    need(isinstance(x, list), "expected an array")
+    for item in x:
+        check_item(item)
+    return x
+
+
 def open_vault_body(doc, vk):
     payload = open_envelope(
-        b64u(doc["body"]), 0x02, subkeys(vk)["meta"], b64u(doc["vaultId"]), "vault.json"
+        b64u(doc["body"]), 0x02, subkeys(vk)["body"], b64u(doc["vaultId"]), "vault.json"
     )
     body = cbor_body(payload)
     need(is_int(body.get("rev")) and body["rev"] >= 1, "rev")
-    need(isinstance(body.get("requires"), list), "body requires")
-    need(isinstance(body.get("slots"), list), "body slots")
+    history = list_of(body.get("history"), lambda h: raw(h, 32))
+    need(len(history) == min(body["rev"] - 1, 64), "history length")
+    list_of(body.get("requires"), text)
+    for s in list_of(body.get("slots"), record):
+        text(s.get("id")), text(s.get("type")), uint(s.get("created")), raw(s.get("hash"), 32)
+    for d in list_of(body.get("devices"), record):
+        raw(d.get("id"), 16), text(d.get("name")), raw(d.get("pub"), 32), uint(d.get("added"))
+        uint(d.get("revoked", 0))
+    for q in list_of(body.get("fileRequests"), record):
+        raw(q.get("id"), 16), raw(q.get("pub"), 32), raw(q.get("priv"), 32)
+        uint(q.get("created")), uint(q.get("expires")), text(q.get("folder"))
+    text(body.get("recoveryConfirmed", ""))
     if body["requires"]:
         raise UnsupportedError("required feature")
     if body["requires"] != doc["requires"]:
@@ -374,7 +464,10 @@ def open_vault_body(doc, vk):
         (s["id"], s["type"]) for s in doc["keySlots"]
     ]:
         raise AuthError("slot lists differ")
-    return payload
+    damaged = [
+        s["id"] for s, r in zip(doc["keySlots"], body["slots"]) if blake2b(to_cbor(s)) != r["hash"]
+    ]
+    return payload, damaged
 
 
 # ---------- packs and trees (spec §8, §9) ----------
@@ -386,37 +479,61 @@ def read_pack(pack, name, keys, vault_id):
     need(start >= 0, "trailerLen")
     trailer = cbor_body(open_envelope(pack[start:-4], 0x20, keys["meta"], vault_id, name))
     chunks, end = {}, 0
+    need(isinstance(trailer.get("chunks"), list) and trailer["chunks"], "trailer chunks")
     for loc in trailer["chunks"]:
         need(isinstance(loc, list) and len(loc) == 4, "chunk-loc")
         id_, type_, offset, length = loc
-        need(offset >= end and offset + length <= start, "record position")
+        raw(id_, 32), uint(type_), uint(offset), uint(length)
+        need(offset == end and offset + length <= start, "record position")
         end = offset + length
-        env = bytes([1, type_]) + pack[offset:end]
         if type_ not in MAX_PAYLOAD:
             raise UnsupportedError("record type")
-        need(type_ in (0x10, 0x11), "record is not a chunk")
+        need(type_ in (0x10, 0x11, 0x12), "record is not a chunk")
+        env = bytes([1, type_]) + pack[offset:end]
         key = keys["data" if type_ == 0x10 else "meta"]
         chunks[id_] = open_envelope(env, type_, key, vault_id, f"chunk/{id_.hex()}", keys["chunkId"])
+    need(end == start, "bytes before the trailer")
     return chunks
 
 
+def file_chunks(e, load):
+    need(("chunks" in e) != ("chunkLists" in e), "either chunks or chunkLists")
+    if "chunks" in e:
+        return list_of(e["chunks"], lambda i: raw(i, 32))
+    out = []
+    need(list_of(e["chunkLists"], lambda i: raw(i, 32)), "empty chunkLists")
+    for i in e["chunkLists"]:
+        part = list_of(cbor_body(load(i, 0x12)).get("chunks"), lambda c: raw(c, 32))
+        need(part, "empty chunk list")
+        out += part
+    return out
+
+
 def read_tree(page_ids, load, above=frozenset()):
-    need(isinstance(page_ids, list) and page_ids, "folder without pages")
+    need(list_of(page_ids, lambda i: raw(i, 32)), "folder without pages")
     need(not above & set(page_ids), "tree contains itself")
     out, previous = [], b""
     for page_id in page_ids:
-        for e in cbor_body(load(page_id))["entries"]:
+        for e in list_of(cbor_body(load(page_id, 0x11)).get("entries"), record):
+            need(isinstance(e.get("name"), (str, bytes)), "entry name type")
             name = e["name"].encode() if isinstance(e["name"], str) else e["name"]
             need(name not in (b"", b".", b"..") and not set(name) & {0, 0x2F}, "entry name")
             need(name > previous, "entries out of order")
             previous = name
+            raw(e.get("id"), 16), uint(e.get("mode"))
+            need(e["mode"] <= 0o7777, "mode")
+            mtime = e.get("mtime")
+            need(isinstance(mtime, list) and len(mtime) == 2 and is_int(mtime[0]), "mtime")
+            uint(mtime[1])
+            need(mtime[1] < 10**9, "nanoseconds")
             out.append(e)
-            if e["kind"] == "file":
-                need(is_int(e.get("size")) and isinstance(e.get("chunks"), list), "file")
-            elif e["kind"] == "dir":
+            if e.get("kind") == "file":
+                uint(e.get("size"))
+                file_chunks(e, load)
+            elif e.get("kind") == "dir":
                 out += read_tree(e.get("tree"), load, above | set(page_ids))
             else:
-                need(e["kind"] == "symlink", "entry kind")
+                need(e.get("kind") == "symlink", "entry kind")
                 need(isinstance(e.get("target"), (str, bytes)), "symlink")
     return out
 
@@ -472,11 +589,28 @@ def main():
     gear = p["gearTable"]
     check("gear table", lambda: [blake2b(b"gear" + bytes([i]), h(gear["key"]))[:8].hex() for i in range(256)] == gear["entries"])
 
+    table = [int(x, 16) for x in gear["entries"]]
+    for c in p["cutPoints"]["cases"]:
+
+        def cuts():
+            if "byte" in c:
+                data = bytes([c["byte"]]) * c["length"]
+            else:
+                blocks = range(-(-c["length"] // 32))
+                data = b"".join(blake2b(h(c["seed"]) + struct.pack(">I", i)) for i in blocks)
+            return cut_points(table, data[: c["length"]]) == c["cuts"]
+
+        check(f"cut points, {c['label']}", cuts)
+
     c_ = load("cbor.json")
+
+    def item_bytes(c):
+        return b"".join(h(x) * n for x, n in c["parts"]) if "parts" in c else h(c["hex"])
+
     for c in c_["accepted"]:
-        check(f"cbor {c['label']}", lambda: cbor(h(c["hex"])) or True)
+        check(f"cbor {c['label']}", lambda: cbor(item_bytes(c)) or True)
     for c in c_["rejected"]:
-        check(f"cbor {c['label']}", lambda: cbor(h(c["hex"])), c["error"])
+        check(f"cbor {c['label']}", lambda: cbor(item_bytes(c)), c["error"])
     for c in c_["bodies"]:
         check(f"cbor body {c['label']}", lambda: cbor_body(h(c["hex"])), c["error"])
 
@@ -493,7 +627,7 @@ def main():
     for how, secret in secrets.items():
         check(f"vault {how}", lambda: unlock(doc, how, secret).hex() == vi["vk"])
     check("vault wrong passphrase", lambda: unlock(doc, "passphrase", vi["wrongPassphrase"]), "AuthError")
-    check("vault body", lambda: open_vault_body(doc, h(vi["vk"])).hex() == vi["body"]["payload"])
+    check("vault body", lambda: open_vault_body(doc, h(vi["vk"])) == (h(vi["body"]["payload"]), []))
     for c in load("vault-variants.json")["cases"]:
         data = h(c["hex"]) if "hex" in c else c["text"].encode("utf-8")
         data = data.ljust(c.get("padToBytes", 0), b" ")
@@ -501,15 +635,21 @@ def main():
         def variant():
             d = parse_vault(data)
             vk = unlock(d, c["unlock"], secrets[c["unlock"]])
-            open_vault_body(d, vk)
-            return vk.hex() == vi["vk"]
+            _, damaged = open_vault_body(d, vk)
+            return vk.hex() == vi["vk"] and damaged == c["damaged"]
 
         check(f"vault variant, {c['label']}", variant, c["error"])
 
     t = load("trees.json")
 
     def tree(c):
-        return read_tree([h(x) for x in c["root"]], lambda i: h(c["pages"][i.hex()]))
+        def page(i, type_):
+            return h(c["pages" if type_ == 0x11 else "chunkLists"][i.hex()])
+
+        entries = read_tree([h(x) for x in c["root"]], page)
+        if "chunks" in c:
+            need([len(file_chunks(e, page)) for e in entries] == c["chunks"], "chunk counts")
+        return entries
 
     for c in t["accepted"]:
         check(f"tree {c['label']}", lambda: len(tree(c)) == c["entries"])
@@ -529,11 +669,11 @@ def main():
 
     def restore():
         got = []
-        for e in read_tree(root["tree"], chunks.__getitem__):
+        for e in read_tree(root["tree"], lambda i, _: chunks[i]):
             r = {k: e[k] for k in ("kind", "mode", "mtime")}
             r["path"] = f"{root['path']}/{e['name']}"
             if e["kind"] == "file":
-                r["content"] = b"".join(chunks[i] for i in e["chunks"]).hex()
+                r["content"] = b"".join(chunks[i] for i in file_chunks(e, None)).hex()
             else:
                 r["target"] = e["target"]
             got.append(r)

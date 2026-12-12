@@ -7,6 +7,7 @@ export const SUBKEY_INFO = {
   chunkId: "nautilus/v1/chunk-id",
   chunker: "nautilus/v1/chunker",
   meta: "nautilus/v1/meta",
+  body: "nautilus/v1/body",
   localDb: "nautilus/v1/local-db",
 } as const;
 
@@ -27,8 +28,10 @@ export interface Subkeys {
   readonly chunkId: SecretKey;
   /** Seeds the chunker's gear table, so chunk boundaries depend on the vault (spec §8.1). */
   readonly chunker: SecretKey;
-  /** Encrypts every other vault object except key slots. */
+  /** Encrypts every other vault object except key slots and the vault body. */
   readonly meta: SecretKey;
+  /** Encrypts the vault body and nothing else: whoever has it can write vault.json (spec §5.2). */
+  readonly body: SecretKey;
   /** SQLCipher key for the local search index; never used in the bucket. */
   readonly localDb: SecretKey;
 }
@@ -39,6 +42,7 @@ export function deriveSubkeys(vk: SecretKey): Subkeys {
     chunkId: hkdfSha256(vk, SUBKEY_INFO.chunkId),
     chunker: hkdfSha256(vk, SUBKEY_INFO.chunker),
     meta: hkdfSha256(vk, SUBKEY_INFO.meta),
+    body: hkdfSha256(vk, SUBKEY_INFO.body),
     localDb: hkdfSha256(vk, SUBKEY_INFO.localDb),
   };
 }
@@ -48,6 +52,7 @@ export function disposeSubkeys(keys: Subkeys): void {
   keys.chunkId.dispose();
   keys.chunker.dispose();
   keys.meta.dispose();
+  keys.body.dispose();
   keys.localDb.dispose();
 }
 

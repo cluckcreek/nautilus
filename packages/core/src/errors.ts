@@ -24,14 +24,44 @@ export class NotFoundError extends NautilusError {}
 /** A conditional write lost: the object exists (create) or changed since it was read (update). */
 export class ConflictError extends NautilusError {}
 
-/** The key slot being replaced was itself replaced on another device (spec §7.4). Nothing was written. */
-export class SlotReplacedError extends ConflictError {}
+/**
+ * Storage refused a request outright (no permission, no such bucket), so nothing was written.
+ * Other storage errors leave that open: a request whose response was lost may have been applied.
+ */
+export class RequestRefusedError extends NautilusError {}
 
 /**
- * vault.json is older than, or not the successor of, the one this device last saw (spec §7.5):
- * someone restored an old copy, or swapped in another vault.
+ * An update of vault.json failed in a way that doesn't show whether it was applied (spec §7.4).
+ * Never tell the user it failed: after replacing a passphrase or recovery key, they must keep both
+ * the old and the new one until this is known.
  */
-export class RollbackError extends NautilusError {}
+export class OutcomeUnknownError extends NautilusError {}
+
+/** The key slot being replaced was itself replaced on another device (spec §7.2). Nothing was written. */
+export class SlotReplacedError extends ConflictError {}
+
+/** Identifies one version of vault.json: what the user accepts when they accept a change. */
+export interface DocumentId {
+  /** Hex. */
+  vaultId: string;
+  /** Hex BLAKE2b-256 of the body envelope. */
+  bodyHash: string;
+}
+
+/**
+ * vault.json is older than the one this device last saw, belongs to another vault, or wasn't built
+ * on the one this device saw (spec §7.5): someone restored an old copy, or swapped in another vault.
+ * Also thrown when so much has changed since that the device can't tell.
+ */
+export class RollbackError extends NautilusError {
+  constructor(
+    message: string,
+    /** The refused document, to pass as `accept` to openVault if the user expected the change. */
+    readonly refused: DocumentId,
+  ) {
+    super(message);
+  }
+}
 
 /** A vault already exists where one was being created. */
 export class VaultExistsError extends NautilusError {}

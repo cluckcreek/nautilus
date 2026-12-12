@@ -2,8 +2,8 @@
  * Messages between main and the core utility process. Only main talks to the core process;
  * the renderer never does. Vault keys exist only in the core process.
  */
-import type { AwsCredentials, VaultAnchor } from "@nautilus/core";
-import type { ErrorInfo, VaultInfo } from "./api.js";
+import type { AwsCredentials, DocumentId, VaultAnchor } from "@nautilus/core";
+import type { CancelOutcome, ErrorInfo, VaultInfo } from "./api.js";
 
 export interface StorageConfig {
   bucket: string;
@@ -20,10 +20,11 @@ export interface DeviceInfo {
   pub: string; // hex, 32 bytes
 }
 
-/** An open vault, with the anchor main saves to notice a rolled-back vault.json (spec §7.5). */
-export interface OpenVault {
-  info: VaultInfo;
-  anchor: VaultAnchor;
+/** What this device knows about vault.json from before, for openVault (spec §7.5). */
+export interface Known {
+  anchor: VaultAnchor | undefined;
+  /** The document the user accepted after it was refused. */
+  accept: DocumentId | undefined;
 }
 
 export interface CoreCalls {
@@ -33,11 +34,11 @@ export interface CoreCalls {
   status: [];
   create: [passphrase: string, device: DeviceInfo, fastKdf: boolean];
   confirmRecovery: [words: string];
-  unlockWithPassphrase: [passphrase: string, device: DeviceInfo, seen: VaultAnchor | undefined];
-  unlockWithRecoveryWords: [words: string, device: DeviceInfo, seen: VaultAnchor | undefined];
+  unlockWithPassphrase: [passphrase: string, device: DeviceInfo, known: Known];
+  unlockWithRecoveryWords: [words: string, device: DeviceInfo, known: Known];
   newRecoveryKey: [];
   confirmNewRecoveryKey: [words: string];
-  discardNewRecoveryKey: [];
+  cancelNewRecoveryKey: [];
   lock: [];
 }
 
@@ -46,13 +47,13 @@ export interface CoreResults {
   probe: void;
   hasVault: boolean;
   status: VaultInfo | null;
-  create: OpenVault & { recoveryWords: string };
-  confirmRecovery: OpenVault;
-  unlockWithPassphrase: OpenVault;
-  unlockWithRecoveryWords: OpenVault;
+  create: { recoveryWords: string };
+  confirmRecovery: void;
+  unlockWithPassphrase: void;
+  unlockWithRecoveryWords: void;
   newRecoveryKey: { recoveryWords: string };
-  confirmNewRecoveryKey: OpenVault;
-  discardNewRecoveryKey: void;
+  confirmNewRecoveryKey: void;
+  cancelNewRecoveryKey: CancelOutcome;
   lock: void;
 }
 
@@ -64,5 +65,19 @@ export interface CoreRequest<M extends CoreMethod = CoreMethod> {
   args: CoreCalls[M];
 }
 
-export type CoreResponse =
-  { id: number; ok: true; value: unknown } | { id: number; ok: false; error: ErrorInfo };
+export type CoreResponse = {
+  id: number;
+  /**
+   * The newest vault.json this process has opened or written, whether or not the call worked. Main
+   * saves it, to notice an older one being put back (spec §7.5).
+   */
+  anchor?: VaultAnchor;
+} & (
+  | { ok: true; value: unknown }
+  | {
+      ok: false;
+      error: ErrorInfo;
+      /** With a RollbackError: the document that was refused. */
+      refused?: DocumentId;
+    }
+);
