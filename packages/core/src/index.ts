@@ -154,7 +154,10 @@ export type {
   GetOptions,
   PutOptions,
   ListOptions,
+  ByteRange,
+  RangeResult,
 } from "./store/object-store.js";
+export { checkByteRange } from "./store/object-store.js";
 export { MemoryStore } from "./store/memory-store.js";
 export { S3Store, type S3StoreOptions, type AwsCredentials } from "./store/s3-store.js";
 export { putImmutable } from "./store/immutable.js";

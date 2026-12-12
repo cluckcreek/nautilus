@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { putImmutable, randomBytes, sha256Base64, type ObjectStore } from "../src/index.js";
+import {
+  putImmutable,
+  randomBytes,
+  sha256Base64,
+  type ByteRange,
+  type ObjectStore,
+} from "../src/index.js";
 import { errorName } from "./helpers.js";
 
 /** Behaviour every ObjectStore must have. Run against MemoryStore always and S3 when configured. */
@@ -84,6 +90,78 @@ export function storeContract(label: string, makeStore: () => ObjectStore) {
       await s.delete(k);
       expect(await s.head(k)).toBeNull();
     });
+
+    it("reads byte ranges and suffixes", async () => {
+      const s = makeStore();
+      const k = prefix() + "packs/ab/r";
+      const b = randomBytes(5000);
+      const { etag } = await s.putIfAbsent(k, b);
+      const cases: [ByteRange, number, number][] = [
+        [{ start: 0, end: 1 }, 0, 1],
+        [{ start: 0, end: 5000 }, 0, 5000],
+        [{ start: 1234, end: 4321 }, 1234, 4321],
+        [{ start: 4999, end: 5000 }, 4999, 5000],
+        [{ suffix: 4 }, 4996, 5000],
+        [{ suffix: 5000 }, 0, 5000],
+        [{ suffix: 64, clamp: true }, 4936, 5000],
+        [{ suffix: 65536, clamp: true }, 0, 5000],
+      ];
+      for (const [range, from, to] of cases) {
+        const r = await s.getRange(k, range);
+        expect(r.size).toBe(5000);
+        expect(r.etag).toBe(etag);
+        expect(Buffer.from(r.body).equals(b.subarray(from, to))).toBe(true);
+      }
+    });
+
+    it("refuses ranges outside the object and malformed ranges", async () => {
+      const s = makeStore();
+      const k = prefix() + "r2";
+      await s.putIfAbsent(k, randomBytes(100));
+      for (const range of [
+        { start: 0, end: 101 },
+        { start: 99, end: 200 },
+        { start: 100, end: 101 },
+        { start: 5000, end: 6000 },
+        { suffix: 101 },
+      ])
+        expect(await errorName(() => s.getRange(k, range)), JSON.stringify(range)).toBe(
+          "FormatError",
+        );
+      for (const range of [
+        { start: 5, end: 5 },
+        { start: 6, end: 5 },
+        { start: -1, end: 5 },
+        { start: 0.5, end: 5 },
+        { suffix: 0 },
+        { suffix: -3 },
+      ])
+        expect(await errorName(() => s.getRange(k, range)), JSON.stringify(range)).toBe(
+          "RangeError",
+        );
+      expect(await errorName(() => s.getRange(prefix() + "missing", { suffix: 4 }))).toBe(
+        "NotFoundError",
+      );
+      const empty = prefix() + "empty";
+      await s.putIfAbsent(empty, Buffer.alloc(0));
+      expect(await errorName(() => s.getRange(empty, { suffix: 1 }))).toBe("FormatError");
+      expect(await errorName(() => s.getRange(empty, { start: 0, end: 1 }))).toBe("FormatError");
+      const whole = await s.getRange(empty, { suffix: 16, clamp: true });
+      expect([whole.body.length, whole.size]).toEqual([0, 0]);
+    });
+
+    it("uploads a pack-sized object in one PUT with its checksum", async () => {
+      const s = makeStore();
+      const k = prefix() + "packs/cd/big";
+      const b = randomBytes(16 * 1024 * 1024 + 1024);
+      await putImmutable(s, k, b);
+      await putImmutable(s, k, b); // an identical retry is a success (§13)
+      const h = await s.head(k);
+      expect(h?.size).toBe(b.length);
+      expect(h?.checksumSha256).toBe(sha256Base64(b));
+      const t = await s.getRange(k, { suffix: 1024 });
+      expect(Buffer.from(t.body).equals(b.subarray(-1024))).toBe(true);
+    }, 60_000);
 
     it("putImmutable treats an identical retry as success and anything else as a conflict", async () => {
       const s = makeStore();
