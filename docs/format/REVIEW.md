@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                                                                                                                             |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`.                                                                                                                        |
-| Reviewer(s)                | Reviews 1–3: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                       |
-| Review dates               | Review 1: 2026-12-11. Reviews 2 and 3: 2026-12-12                                                                                                                                                                                                                                 |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Not signed off. |
+| Field                      | Value                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`.                                                                                                                                                                       |
+| Reviewer(s)                | Reviews 1–4: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                 |
+| Review dates               | Review 1: 2026-12-11. Reviews 2–4: 2026-12-12                                                                                                                                                                                                                                                                                                               |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**, with 2 new findings (37, 38), both open. Not signed off. |
 
 ## Scope given to reviewers
 
@@ -45,7 +45,7 @@ specification gap. **Info** needs no change, but the authors should be aware of 
 | 13  | `core` memory hygiene       | Minor key- and secret-handling nits                                                                                        | Info     | Fixed, or documented where inherent                                                       |
 
 The sections after "Resolutions (2026-12-12)", up to "Review 2", are Review 1 as written, and describe the spec
-and code before these changes. "Review 2" checks the changes and adds findings 14 to 27, and "Review 3" at the end adds 28 to 36.
+and code before these changes. "Review 2" checks the changes and adds findings 14 to 27, "Review 3" adds 28 to 36, and "Review 4" at the end adds 37 and 38.
 
 ### Resolutions (2026-12-12)
 
@@ -957,3 +957,51 @@ its own records.
 **Runs at `7b5d90e`.** `pnpm test` 409 passed, 18 skipped (the S3 tests ran against SeaweedFS),
 desktop e2e 24 passed, crash harness 9 scenarios × 150 seeds without violations, all 7 fuzz targets
 40 s each without findings, `vectors:verify` 308/308, `vectors:crosscheck` 320/320.
+
+## Review 4 (2026-12-12)
+
+Fourth pass, by Claude Opus 5.5, which did Reviews 1–3 and wrote their fixes. It is not an
+independent review, and not the sign-off the M0 gate asks for. It read the changes since Review 3
+(commit `a637b04`), and went through the modules earlier passes had only skimmed: `crypto/kdf.ts`,
+`crypto/recovery.ts`, `crypto/hkdf.ts` and the S3 store's error mapping.
+
+**Outcome: changes requested.** No cryptographic problem was found. The fixes for 28–36 hold up,
+except that one of them made the desktop app mishandle a vault that disappears (37). The other
+finding is wording.
+
+### New findings
+
+| #   | Section           | Finding                                                                               | Severity | Format | Resolution |
+| --- | ----------------- | ------------------------------------------------------------------------------------- | -------- | ------ | ---------- |
+| 37  | §7.5; desktop app | A new vault made where a known one disappeared is never trusted, and nobody is warned | Low      | No     | Open       |
+| 38  | §8.3              | The rule on checking packs names the wrong moment for the listing                     | Low      | No     | Open       |
+
+### 37. A vault that disappears (Low)
+
+If `vault.json` is deleted, the app offers to create a vault, without mentioning that this computer
+had opened one in this bucket. That is worth saying: an adversary who deletes it gets the user to
+make a new vault, while the old backups are still in the bucket. Since finding 34's fix, the app
+also never saves the new vault's anchor, because it belongs to a different vault than the one it
+remembers. **Reproduced** with an end-to-end test: create a vault, delete `vault.json`, create
+another, lock, and unlocking it fails as "a different vault". Fix: warn on the create screen when
+this computer remembers a vault in the bucket, and once the user creates one anyway, let its anchor
+replace the old one.
+
+### 38. When to list the packs (Low)
+
+§8.3 asks for a listing of `packs/` "made during the run and before its prune lock check". What makes
+the listing safe is that the run holds its lock: prune can't delete anything after it, until the
+lock is lost, which §11.4 now checks for. Fix: say that the listing is made after the run takes its
+lock.
+
+### Checked in Review 4 and found sound
+
+- **Passphrases and recovery words.** NFKC before Argon2id, and NFKD with case folding before the
+  BIP-39 lookup, as §5.3 and §5.4 say. Argon2id bounds are checked before any derivation, also in
+  `argon2id` itself. Buffers holding the passphrase or the entropy are wiped.
+- **Subkeys.** Six distinct `info` strings, HKDF with an empty salt, and the recovery KEK under its
+  own label.
+- **S3 errors.** Only a 4xx answer to a single attempt counts as refused. 408, 409 and 429 don't.
+  The size limit is checked against `Content-Length` before the body is read.
+- **Fixes 28–36.** Each test fails with its fix taken out (checked for 28), and the vectors pass in
+  all three readers.
