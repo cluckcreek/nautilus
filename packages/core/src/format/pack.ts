@@ -7,7 +7,7 @@ import {
   type Unversioned,
   withoutUndefined,
 } from "./cbor.js";
-import { EnvelopeType, MAX_PAYLOAD, MIN_ENVELOPE, isChunkType } from "./envelope.js";
+import { EnvelopeType, MAX_PAYLOAD, MIN_ENVELOPE, isChunkType, paddedLength } from "./envelope.js";
 
 /** The envelope types a pack record can hold (spec §8.1). */
 export type ChunkType =
@@ -37,6 +37,12 @@ export const TRAILER_LEN_BYTES = 4;
 export const MAX_PACK_BYTES = 1024 * 1024 * 1024;
 /** The shortest record: an envelope (§6.2 step 1) without its version and type bytes. */
 export const MIN_RECORD = MIN_ENVELOPE - 2;
+/**
+ * The longest record: the largest chunk payload (8 MiB, stored uncompressed) with its flags byte
+ * and 0x80 marker, padded (spec §6.1), plus the 24-byte nonce and 16-byte tag.
+ */
+export const MAX_RECORD =
+  24 + paddedLength(EnvelopeType.DataChunk, MAX_PAYLOAD[EnvelopeType.DataChunk] + 2) + 16;
 /** The longest trailer envelope a reader can accept: 16 MiB of payload, padded, plus overhead. */
 const MAX_TRAILER_ENVELOPE = MAX_PAYLOAD[EnvelopeType.PackTrailer] * 2;
 

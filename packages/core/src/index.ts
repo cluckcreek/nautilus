@@ -93,6 +93,7 @@ export {
   parsePackTrailer,
   splitPack,
   MAX_PACK_BYTES,
+  MAX_RECORD,
   MIN_RECORD,
   TRAILER_LEN_BYTES,
   type ChunkLoc,
@@ -199,3 +200,4 @@ export {
   type LockHolder,
   type LockOptions,
 } from "./lock/lock.js";
+export * from "./pack/index.js";
