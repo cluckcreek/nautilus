@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                                    |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`.                                                          |
-| Reviewer(s)                | Reviews 1 and 2: Claude Opus 5.5 (AI model), which also wrote the fixes. Neither is the independent sign-off the M0 gate asks for.                                                       |
-| Review dates               | Review 1: 2026-12-11. Review 2: 2026-12-12                                                                                                                                               |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Not signed off. |
+| Field                      | Value                                                                                                                                                                                                                                                            |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`.                                                                                                       |
+| Reviewer(s)                | Reviews 1–3: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                      |
+| Review dates               | Review 1: 2026-12-11. Reviews 2 and 3: 2026-12-12                                                                                                                                                                                                                |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**, with 9 new findings (28–36), all open. Not signed off. |
 
 ## Scope given to reviewers
 
@@ -45,7 +45,7 @@ specification gap. **Info** needs no change, but the authors should be aware of 
 | 13  | `core` memory hygiene       | Minor key- and secret-handling nits                                                                                        | Info     | Fixed, or documented where inherent                                                       |
 
 The sections after "Resolutions (2026-12-12)", up to "Review 2", are Review 1 as written, and describe the spec
-and code before these changes. "Review 2" at the end checks the changes and adds findings 14 to 27.
+and code before these changes. "Review 2" checks the changes and adds findings 14 to 27, and "Review 3" at the end adds 28 to 36.
 
 ### Resolutions (2026-12-12)
 
@@ -771,3 +771,165 @@ both readers. Do it before the M1 tree reader is written.
 mutated input: 300 000 zstd frames, 600 000 CBOR items and 400 000 `vault.json` documents. The only
 disagreement was finding 20. Not run: the desktop tests, the crash harness, the fuzzers, and
 anything against real S3.
+
+## Review 3 (2026-12-12)
+
+Third pass, by Claude Opus 5.5, which did Reviews 1 and 2 and wrote their fixes. It is not an
+independent review, and not the sign-off the M0 gate asks for. It read `v1.md`, `@nautilus/core`,
+`tools/format-vectors`, the crash harness and the desktop app at commit `7b5d90e`. This time it also
+read the sections nobody has implemented yet (§8.3, §9–§11) as a writer of M1 and M2 would.
+
+**Outcome: changes requested. Don't freeze v1 yet.** The fixes for 14–27 hold up, and again no key,
+nonce or AEAD misuse was found. But two core functions don't keep the promises Review 2 added (28,
+29), and several rules that a backup and restore client will depend on are missing (30, 31, 33).
+Findings 30, 31, 32 and 35 change what readers or writers must do, so they belong in v1.
+
+"Reproduced" means a script run against this commit showed the result. The scripts were temporary.
+
+### Status of the Review 2 findings
+
+All fourteen are fixed as their resolutions say. Two of the new mechanisms have a gap: cancelling a
+new recovery key (18; see 28) and rewriting `vault.json` (25; see 29).
+
+### New findings
+
+| #   | Section                 | Finding                                                                                              | Severity | Format | Resolution |
+| --- | ----------------------- | ---------------------------------------------------------------------------------------------------- | -------- | ------ | ---------- |
+| 28  | §7.4; `vault.ts`        | Cancelling while a confirm is still running says the old words work, when the new ones replaced them | Medium   | No     | Open       |
+| 29  | §7; `vault-document.ts` | Core can write a `vault.json` larger than 2 MiB, which no reader will open                           | Medium   | No     | Open       |
+| 30  | §8.3                    | Index files that a crashed prune left behind come back into use once their superseder is gone        | Medium   | Yes    | Open       |
+| 31  | §9, §10, §11.1          | Nothing says how to restore names and paths safely: `..\`, case collisions and symlinks              | Medium   | Yes    | Open       |
+| 32  | §6.2, §7.2; `vault.ts`  | A key slot's `wrappedKey` may be of any length, so one slot can be made to open under many keys      | Low      | Yes    | Open       |
+| 33  | §10, §11.4              | A run that sleeps past its lock's expiry can commit a snapshot whose packs prune has deleted         | Low      | Yes    | Open       |
+| 34  | §7.5; desktop app       | The app can save an older anchor over a newer one                                                    | Low      | No     | Open       |
+| 35  | §11.1, §11.2, §11.3     | Device IDs and sequence numbers appear twice, and nothing says they must agree                       | Low      | Yes    | Open       |
+| 36  | Several                 | Smaller points                                                                                       | Info     | No     | Open       |
+
+### 28. Cancelling during a confirm gives the wrong answer (Medium)
+
+`PendingRecoveryKey.cancel()` assumes nothing is in flight unless an earlier `confirm` has _failed_.
+A `confirm` that is still waiting for S3 hasn't marked itself unsettled yet. So a `cancel` that runs
+meanwhile skips the check, returns `{ replaced: false }` and wipes the new key, and then the confirm
+lands. **Reproduced:** calling `confirm(words)` and `cancel()` together gave
+`{ replaced: false }`, after which the old words gave AuthError and only the new ones opened the
+vault. The user is told to keep words that no longer work, and the words that do are gone.
+
+The desktop app disables Cancel while a confirm runs, so it can't hit this today. But the API exists
+to tell the truth here, and a CLI or a later screen would hit it. Fix: mark the write unsettled
+_before_ sending it. Updates of one vault already run one at a time, so `cancel`'s settling write
+then queues behind the confirm and sees its result.
+
+### 29. A rewrite can produce a vault.json nobody can open (Medium)
+
+Readers reject a `vault.json` over 2 MiB, and §7 says writers MUST NOT produce one. Core doesn't
+check. It also pretty-prints, so a document that was under the limit can grow past it when
+rewritten. **Reproduced:** a 1.4 MB document with an unknown field holding 700 000 zeros was
+rewritten by an ordinary `updateBody` as 4.9 MB, and from then on every `openVault` failed with
+FormatError. Someone who can write the bucket can already delete the file. But here an honest device
+breaks the vault while reporting success, and the anchors then point at a document no device can
+open. Fix: check the serialized size, and the body's payload limit, before sending, and refuse with
+FormatError having written nothing.
+
+### 30. Superseded index files can come back (Medium)
+
+§8.3 counts an index file only if no _present_ file names it in `supersedes`. Suppose prune writes
+N, which supersedes O1 and O2, and crashes after deleting only O1. N keeps O2 hidden. A later prune
+compacts N into M and lists N in M's `supersedes`, but not O2, so once N is deleted O2 counts again.
+Its entries can point at packs that prune has since removed. A backup then deduplicates against
+chunks that don't exist, and commits a snapshot that can't be restored. That breaks §10's promise
+that a snapshot that exists is complete, and nobody notices until a restore. Someone who can write
+the bucket can do the same on purpose by putting back an old index file. That is more than deleting
+data, because it makes new backups incomplete without any sign.
+
+Fix: a file that compacts others MUST also list in `supersedes` every name those files list that
+still exists. And before a run relies on an index entry to skip uploading a chunk, it MUST know that
+the pack exists, for example from one listing of `packs/` per run.
+
+### 31. Restoring names and paths isn't specified (Medium)
+
+§9 forbids `/`, NUL, `.` and `..` in a name, which is enough on Linux. It doesn't say what a restore
+does on systems with other rules. A file named `..\..\x`, legal on Linux and easy to plant (say, in
+an archive the user unpacks), becomes a path traversal when restored on Windows. `CON`, `a:b` and
+names ending in a dot or space have other effects there. On case-insensitive or Unicode-normalizing
+systems (macOS, Windows), the entries `A` (a symlink to `/etc`) and `a/passwd` (a file) end up
+writing through the symlink, which is how CVE-2021-21300 attacked Git. Sync ops (§11.1) carry whole
+`/`-separated paths with no rule on their parts, and `root.path` (§10) is absolute. The format is
+what tells every future restore and sync client what it may trust, so the rule belongs here, even
+though nothing restores yet.
+
+Fix: add a section on restoring. Each part of an op path follows the rules for a name. A restore MUST
+NOT create anything outside the folder it restores into, MUST NOT follow a symlink while creating or
+writing a file, and MUST refuse or rename names the target system can't hold as one component, or
+that collide with another name there. It restores to a folder the user picks, and uses `root.path`
+only as a suggestion.
+
+### 32. Key slots of any length (Low)
+
+A passphrase slot's `wrappedKey` must hold a 32-byte VK, so a genuine one is always 106 bytes. Core
+decrypts any length, up to the 2 MiB of the document. **Reproduced:** a slot with 100 000 extra
+bytes was decrypted and failed only at authentication. XChaCha20-Poly1305 doesn't commit to its key,
+and a long enough ciphertext can be built that authenticates under many chosen keys (Len, Grubbs and
+Ristenpart, _Partitioning Oracle Attacks_, USENIX Security 2021). §14.1 sets this aside for v1
+because each slot has one legitimate key. But the bucket writer chooses the ciphertext. Whether an
+unlock then fails at the slot or at the body gives a signal, both in the error the user sees and in
+what the device does next, that the attacker can use to test many passphrases at once. With the KDF
+parameters also theirs to choose, that is cheaper than guessing offline. The reader doesn't need to
+accept anything but 106 bytes. Fix: a slot whose `wrappedKey` isn't exactly 106 bytes is malformed
+(§7.2), skipped before any KDF runs. Add a vector.
+
+### 33. A sleeping run can outlive its lock (Low)
+
+A backup holds a shared lock that it refreshes every 5 minutes. If the laptop sleeps for more than 40
+minutes during a run, the lock counts as expired, prune can take its exclusive lock and delete the
+run's packs, which nothing references yet, and the backup then wakes and commits a snapshot that
+refers to them. §10's commit rule doesn't help, since the packs did exist when they were written.
+The same goes for prune. Fix: before committing a snapshot, and before each batch of deletions, a
+process MUST check that its lock object still exists and hasn't expired by its own clock. Otherwise
+it gives up the run, or checks again that everything it depends on exists.
+
+### 34. The app can save an older anchor (Low)
+
+Main saves the anchor from each core reply. Replies are handled concurrently, and each save reads
+the config file, changes it and writes it back. A lock that arrives during an update gets a reply
+with the older `rev`, and its save can finish last. §7.5 says that overlapping updates MUST NOT move
+the anchor back. Core keeps to that, but the app doesn't. The core process also handles calls
+concurrently, so an unlock of one bucket that finishes after the user has switched to another can
+open the first bucket's vault and save its anchor under the second. Fix: save anchors one at a time,
+never to a lower `rev` of the same vault, and only for the bucket the call was made against.
+
+### 35. Fields repeated in the S3 key (Low)
+
+Journal entries carry `device` and `seq` both in the payload and in their S3 key, audit segments do
+the same, and search manifests carry `device`. The binding name authenticates the key, so the copy
+in the payload only matters to a buggy or hostile key holder, but two readers can still disagree on
+which to believe. Fix: readers MUST reject a payload whose `device` or `seq` differs from its key,
+and an audit segment whose first entry's `seq` isn't the one in its key. Also say that the audit
+chain can't show that newer segments were deleted. Only the device that wrote them can tell, from
+its own records.
+
+### 36. Smaller points (Info)
+
+- `confirmRecovery` succeeds with words that open a damaged slot, but `recoveryConfirmed` then stays
+  false. The user is told nothing. It should say that the slot is damaged and offer a new key.
+- If a confirm's outcome is unknown and `vault.json` is then refused as rolled back, `cancel` throws
+  RollbackError every time, and the app keeps showing the words screen. Locking ends that (and says
+  "unknown"). The words screen should explain it.
+
+### Checked in Review 3 and found sound
+
+- **History and anchors.** `descendsFrom` matches §7.5 at every distance from 0 to 65, and the
+  accepted document is matched by vault ID and body hash. Accepting doesn't skip the vault ID check
+  for any other document.
+- **Retries.** A resend uses the same bytes and condition. A settling write in `cancel` can't follow
+  the lost write, since both use the same ETag. The crash harness's cancel scenario, with requests
+  that arrive late, found no violation in 150 seeds and caught a deliberately broken `cancel`.
+- **Slot hashes.** CBOR of a slot is well defined for every document §7 lets through, and writers
+  copy recorded hashes.
+- **Padding and packs.** Every record is a multiple of 1024 bytes, checked for all three chunk types
+  from 0 to 300 000 bytes.
+- **Body key.** Separate from the meta key in core, the generator, the verifier and the Python
+  reader.
+
+**Runs at `7b5d90e`.** `pnpm test` 409 passed, 18 skipped (the S3 tests ran against SeaweedFS),
+desktop e2e 24 passed, crash harness 9 scenarios × 150 seeds without violations, all 7 fuzz targets
+40 s each without findings, `vectors:verify` 308/308, `vectors:crosscheck` 320/320.
