@@ -183,3 +183,5 @@ export {
   type SecretName,
   type SecretStore,
 } from "./secrets/secret-store.js";
+
+export * from "./scan/index.js";
