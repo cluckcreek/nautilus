@@ -25,6 +25,7 @@ export {
   type Subkeys,
 } from "./crypto/hkdf.js";
 export { chunkId, blake2b256, gearTable } from "./crypto/hash.js";
+export { Chunker, MAX_CHUNK, MIN_CHUNK, NORMAL_CHUNK } from "./chunk/chunker.js";
 export {
   argon2id,
   calibrateArgon2,
@@ -134,6 +135,19 @@ export {
   type SnapshotStats,
 } from "./format/snapshot.js";
 export { encodeLock, parseLock, type Lock, type LockKind } from "./format/lock.js";
+
+export {
+  StateDb,
+  STATE_SCHEMA_VERSION,
+  type BackupRoot,
+  type FileState,
+  type KnownChunk,
+  type OpenedState,
+  type OpenStateOptions,
+  type PackRecord,
+  type SnapshotRecord,
+} from "./state/state-db.js";
+export { rebuildState, type RebuildReport, type RebuildSource } from "./state/rebuild.js";
 
 export {
   createVault,

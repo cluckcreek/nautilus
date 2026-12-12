@@ -9,5 +9,5 @@
     "rootDir": "..",
     "types": ["node"]
   },
-  "include": ["**/*.ts", "../fuzz/*.ts"]
+  "include": ["**/*.ts", "../fuzz/*.ts", "../bench/*.ts"]
 }
