@@ -134,7 +134,9 @@ function lockDownSessions(): void {
 let secrets: SafeStorageSecretStore;
 let config: ConfigFile;
 let keychainProblem: string | null = null;
-const core = new CoreHost(join(here, "core.js"), remember);
+const core = new CoreHost(join(here, "core.js"), remember, [
+  `--state-dir=${join(app.getPath("userData"), "state")}`,
+]);
 let configured = false;
 let window: BrowserWindow | null = null;
 
