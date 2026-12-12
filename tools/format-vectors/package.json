@@ -7,10 +7,11 @@
   "type": "module",
   "scripts": {
     "generate": "tsx src/generate.ts",
-    "verify": "tsx src/verify.ts",
+    "verify": "tsx --conditions=source src/verify.ts",
     "test": "vitest run"
   },
   "dependencies": {
+    "@nautilus/restore-cli": "workspace:^",
     "@scure/bip39": "^1",
     "cborg": "^4",
     "sodium-native": "^4",

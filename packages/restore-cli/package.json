@@ -1,0 +1,32 @@
+{
+  "name": "@nautilus/restore-cli",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Reads and restores a Nautilus vault from S3 using only docs/format/v1.md: an independent reader that shares no code with @nautilus/core.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./reader": {
+      "source": "./src/reader/index.ts",
+      "types": "./dist/reader/index.d.ts",
+      "default": "./dist/reader/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3",
+    "@scure/bip39": "^1",
+    "cborg": "^4",
+    "sodium-native": "^4"
+  },
+  "devDependencies": {
+    "@nautilus/core": "workspace:^",
+    "@types/sodium-native": "^2.3.9",
+    "fast-check": "^4.11.0"
+  },
+  "engines": {
+    "node": ">=22.15"
+  }
+}

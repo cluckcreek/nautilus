@@ -6,11 +6,11 @@
   "type": "module",
   "packageManager": "pnpm@9.15.0",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.15"
   },
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b && tsc -p tools/format-vectors && tsc -p packages/core/test && tsc -p packages/testkit/test && tsc -p infra/cloudformation && tsc -p apps/desktop",
+    "typecheck": "tsc -b && tsc -p tools/format-vectors && tsc -p packages/core/test && tsc -p packages/testkit/test && tsc -p packages/restore-cli/test && tsc -p infra/cloudformation && tsc -p apps/desktop",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

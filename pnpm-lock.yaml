@@ -137,6 +137,31 @@ importers:
         specifier: ^4.11.0
         version: 4.11.0
 
+  packages/restore-cli:
+    dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3
+        version: 3.1178.0
+      '@scure/bip39':
+        specifier: ^1
+        version: 1.6.0
+      cborg:
+        specifier: ^4
+        version: 4.5.8
+      sodium-native:
+        specifier: ^4
+        version: 4.3.3
+    devDependencies:
+      '@nautilus/core':
+        specifier: workspace:^
+        version: link:../core
+      '@types/sodium-native':
+        specifier: ^2.3.9
+        version: 2.3.9
+      fast-check:
+        specifier: ^4.11.0
+        version: 4.11.0
+
   packages/testkit:
     dependencies:
       '@nautilus/core':
@@ -145,6 +170,9 @@ importers:
 
   tools/format-vectors:
     dependencies:
+      '@nautilus/restore-cli':
+        specifier: workspace:^
+        version: link:../../packages/restore-cli
       '@scure/bip39':
         specifier: ^1
         version: 1.6.0

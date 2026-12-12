@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 import { VECTOR_DIR, verifyAll } from "../src/verify.js";
 
 describe("format v1 test vectors", () => {
-  it("all checks pass on the checked-in vectors", () => {
-    const failed = verifyAll().filter((r) => !r.ok);
+  it("all checks pass on the checked-in vectors", async () => {
+    const failed = (await verifyAll()).filter((r) => !r.ok);
     expect(failed).toEqual([]);
   });
 
@@ -41,19 +41,19 @@ describe("format v1 test vectors", () => {
   // Its zstd errors once arrived after the check had already passed.
   it.each(["truncated zstd frame", "bytes after the zstd frame", "a skippable frame alone"])(
     "rejects %s itself, not just as a vector",
-    (label) => {
-      const r = verifyAll().find((x) => x.name === `envelope: rejects ${label}`);
+    async (label) => {
+      const r = (await verifyAll()).find((x) => x.name === `envelope: rejects ${label}`);
       expect(r).toEqual({ name: `envelope: rejects ${label}`, ok: true });
     },
   );
 
-  it.each(mutations)("detects a corrupted %s (%s)", (file, checkName, mutate) => {
+  it.each(mutations)("detects a corrupted %s (%s)", async (file, checkName, mutate) => {
     const dir = mkdtempSync(join(tmpdir(), "nautilus-vectors-"));
     cpSync(VECTOR_DIR, dir, { recursive: true });
     const j = JSON.parse(readFileSync(join(dir, file), "utf8"));
     mutate(j);
     writeFileSync(join(dir, file), JSON.stringify(j));
-    const r = verifyAll(dir).find((x) => x.name === checkName);
+    const r = (await verifyAll(dir)).find((x) => x.name === checkName);
     expect(r?.ok).toBe(false);
   });
 });

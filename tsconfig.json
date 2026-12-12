@@ -9,6 +9,9 @@
     },
     {
       "path": "packages/testkit"
+    },
+    {
+      "path": "packages/restore-cli"
     }
   ]
 }
