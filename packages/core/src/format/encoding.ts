@@ -36,6 +36,9 @@ export function describeValue(v: unknown): string {
   }
 }
 
+/** True if `s` holds half of a surrogate pair, which no UTF-8 can represent (spec §7). */
+export const hasLoneSurrogate = (s: string): boolean => /\p{Surrogate}/u.test(s);
+
 export function u16be(n: number): Buffer {
   const b = Buffer.alloc(2);
   b.writeUInt16BE(n);

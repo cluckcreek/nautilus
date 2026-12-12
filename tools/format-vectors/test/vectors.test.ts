@@ -23,7 +23,8 @@ describe("format v1 test vectors", () => {
     [
       "envelope.json",
       "envelope: rejects reserved flag bit set",
-      (j) => (j.negative[6].error = "AuthError"),
+      (j) =>
+        (j.negative.find((c: Json) => c.label === "reserved flag bit set").error = "AuthError"),
     ],
     [
       "envelope.json",
@@ -37,6 +38,15 @@ describe("format v1 test vectors", () => {
       (j) => (j.expectedRestore[1].mode = 0o644),
     ],
   ];
+  // Its zstd errors once arrived after the check had already passed.
+  it.each(["truncated zstd frame", "bytes after the zstd frame", "a skippable frame alone"])(
+    "rejects %s itself, not just as a vector",
+    (label) => {
+      const r = verifyAll().find((x) => x.name === `envelope: rejects ${label}`);
+      expect(r).toEqual({ name: `envelope: rejects ${label}`, ok: true });
+    },
+  );
+
   it.each(mutations)("detects a corrupted %s (%s)", (file, checkName, mutate) => {
     const dir = mkdtempSync(join(tmpdir(), "nautilus-vectors-"));
     cpSync(VECTOR_DIR, dir, { recursive: true });

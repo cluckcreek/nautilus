@@ -1,6 +1,7 @@
 import {
   ConflictError,
   NautilusError,
+  type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
@@ -16,6 +17,8 @@ import {
  *   afterwards reaches storage.
  * - `fail-before` / `fail-after`: a network error, before or after the request was applied.
  *   The client sees an error and carries on.
+ * - `fail-late`: a network error, and the request is applied only `ms` later, if its condition
+ *   still holds by then. This is a timeout on a request that is still on its way.
  * - `conflict-after`: the write is applied, but the client is told it lost the race. This is
  *   what an SDK retry looks like when the first attempt's response was lost: the retry's
  *   condition fails against the client's own write.
@@ -27,13 +30,14 @@ export type FaultKind =
   | "crash-after"
   | "fail-before"
   | "fail-after"
+  | "fail-late"
   | "conflict-after"
   | "truncate-read"
   | "delay";
 
 export interface Fault {
   kind: FaultKind;
-  /** For `delay`. */
+  /** For `delay` and `fail-late`. */
   ms?: number;
   /** For `truncate-read`: fraction of the body kept, in [0, 1). */
   keep?: number;
@@ -75,6 +79,7 @@ export interface InjectedFault extends StoreOp {
 export class FaultInjector {
   #seq = 0;
   readonly #dead = new Set<number>();
+  readonly #late: Promise<void>[] = [];
   /** Every operation, in the order it reached storage. */
   readonly log: StoreOp[] = [];
   readonly faults: InjectedFault[] = [];
@@ -87,6 +92,11 @@ export class FaultInjector {
   /** The store as `client` sees it. */
   storeFor(client: number): ObjectStore {
     return new FaultyStore(this, client);
+  }
+
+  /** Resolves once no request is still on its way. */
+  async settled(): Promise<void> {
+    await Promise.all(this.#late);
   }
 
   isDead(client: number): boolean {
@@ -124,6 +134,14 @@ export class FaultInjector {
       case "fail-after":
         await apply().catch(() => {});
         throw new InjectedFailure(`injected failure after ${op} ${key}`);
+      case "fail-late":
+        this.#late.push(
+          new Promise((r) => setTimeout(r, fault.ms ?? 5)).then(apply).then(
+            () => {},
+            () => {},
+          ),
+        );
+        throw new InjectedFailure(`injected timeout of ${op} ${key}`);
       case "conflict-after":
         if (op !== "putIfAbsent" && op !== "putIfMatch") return apply();
         await apply().catch(() => {});
@@ -145,12 +163,12 @@ class FaultyStore implements ObjectStore {
     readonly client: number,
   ) {}
 
-  get(key: string): Promise<StoredObject> {
+  get(key: string, opts?: GetOptions): Promise<StoredObject> {
     return this.injector.run(
       this.client,
       "get",
       key,
-      () => this.injector.inner.get(key),
+      () => this.injector.inner.get(key, opts),
       (v, keep) => ({ ...v, body: v.body.subarray(0, Math.floor(v.body.length * keep)) }),
     );
   }

@@ -61,6 +61,12 @@ const extra = fc.dictionary(
         "expires",
         "folder",
         "v",
+        "rev",
+        "requires",
+        "history",
+        "hash",
+        "slots",
+        "type",
         "devices",
         "fileRequests",
         "recoveryConfirmed",
@@ -91,23 +97,54 @@ const fileRequest = fc
     extra,
   )
   .map(([r, x]) => ({ ...x, ...r }));
+const slotRecord = fc
+  .tuple(fc.record({ id: fc.string(), type: fc.string(), created: time, hash: bytes(32) }), extra)
+  .map(([s, x]) => ({ ...x, ...s }));
 const body: fc.Arbitrary<VaultBody> = fc
   .tuple(
+    fc.record({
+      rev: fc.oneof(
+        fc.integer({ min: 1, max: 70 }),
+        fc.maxSafeNat().map((n) => n || 1),
+      ),
+      requires: fc.array(fc.string(), { maxLength: 2 }),
+      slots: fc.array(slotRecord, { maxLength: 3 }),
+    }),
     fc.array(device, { maxLength: 4 }),
     fc.array(fileRequest, { maxLength: 3 }),
     fc.option(fc.string(), { nil: undefined }),
     extra,
   )
   .map(
-    ([devices, fileRequests, recoveryConfirmed, x]) =>
+    ([head, devices, fileRequests, recoveryConfirmed, x]) =>
       ({
         ...x,
         v: 1,
+        ...head,
+        history: Array.from({ length: Math.min(head.rev - 1, 64) }, (_, i) =>
+          new Uint8Array(32).fill(i),
+        ),
         devices,
         fileRequests,
         ...(recoveryConfirmed === undefined ? {} : { recoveryConfirmed }),
       }) as VaultBody,
   );
+
+/** JSON that spec §7 allows: plain integers only, and object keys that CBOR can hold too. */
+const jsonKey = fc
+  .string({ maxLength: 23 })
+  .filter((k) => Buffer.byteLength(k) < 24 && k !== "__proto__");
+const jsonValue = fc.letrec<{ v: unknown }>((tie) => ({
+  v: fc.oneof(
+    { maxDepth: 4 },
+    fc.maxSafeInteger(),
+    fc.string({ unit: "grapheme" }),
+    fc.boolean(),
+    fc.constant(null),
+    fc.array(tie("v"), { maxLength: 3 }),
+    fc.dictionary(jsonKey, tie("v"), { maxKeys: 3 }),
+  ),
+})).v;
 
 const b64u = (n: number) => bytes(n).map(toB64u);
 const slotType = fc.constantFrom("passphrase", "recovery", "member-x25519", "future-kind");
@@ -117,29 +154,18 @@ const vaultDoc = fc
     fc.string(),
     fc.uniqueArray(
       fc.record(
-        { id: b64u(8), type: slotType, wrappedKey: b64u(75), note: fc.jsonValue() },
+        { id: b64u(8), type: slotType, wrappedKey: b64u(75), note: jsonValue },
         { requiredKeys: ["id", "type", "wrappedKey"] },
       ),
       { minLength: 1, maxLength: 4, selector: (s) => s.id },
     ),
     b64u(40),
     fc.dictionary(
-      fc
-        .string()
-        .filter(
-          (k) =>
-            ![
-              "format",
-              "version",
-              "requires",
-              "vaultId",
-              "created",
-              "keySlots",
-              "body",
-              "__proto__",
-            ].includes(k),
-        ),
-      fc.jsonValue(),
+      jsonKey.filter(
+        (k) =>
+          !["format", "version", "requires", "vaultId", "created", "keySlots", "body"].includes(k),
+      ),
+      jsonValue,
       { maxKeys: 3 },
     ),
   )
@@ -199,9 +225,36 @@ describe("CBOR properties", () => {
     for (const depth of [100, 10_000, 100_000]) {
       const arrays = Buffer.concat([Buffer.alloc(depth, 0x81), Buffer.from([0x00])]);
       const maps = Buffer.concat([Buffer.from("a16161".repeat(depth), "hex"), Buffer.from([0x00])]);
-      cbor(arrays);
-      cbor(maps);
+      expect(cbor(arrays)).toBe(false);
+      expect(cbor(maps)).toBe(false);
     }
+  });
+
+  it("refuses to write what readers must reject", () => {
+    let deep: unknown = 0;
+    for (let i = 0; i < 33; i++) deep = [deep];
+    const bad: unknown[] = [
+      deep,
+      1.5,
+      2 ** 53,
+      undefined,
+      "\ud800",
+      { a: undefined },
+      { ["k".repeat(24)]: 1 },
+    ];
+    for (const v of bad) expect(() => cborEncode(v)).toThrow(FormatError);
+  });
+
+  it("holds long arrays, as index files and pack trailers do", () => {
+    const ids = Array.from({ length: 300_000 }, (_, i) => i);
+    expect(cborDecode(cborEncode({ v: 1, ids }))).toEqual({ v: 1, ids });
+  });
+
+  it("copies byte strings, so that wiping the input doesn't change the result", () => {
+    const enc = cborEncode({ a: Buffer.alloc(100, 7) });
+    const got = cborDecode(enc) as { a: Uint8Array };
+    enc.fill(0);
+    expect(got.a.every((x) => x === 7)).toBe(true);
   });
 });
 
@@ -228,7 +281,7 @@ describe("vault body properties", () => {
     fc.assert(
       fc.property(body, fc.nat(), cborValue, (b, at, junk) => {
         // Replace one field of one record with an arbitrary value.
-        const recs = [...b.devices, ...b.fileRequests];
+        const recs = [...b.devices, ...b.fileRequests, ...b.slots];
         if (!recs.length) return;
         const rec = recs[at % recs.length]!;
         const k = Object.keys(rec)[at % Object.keys(rec).length]!;
@@ -298,6 +351,48 @@ describe("vault.json properties", () => {
       expect(() => vaultJson(Buffer.from(JSON.stringify(doc)))).not.toThrow();
       expect(vaultBody(cborEncode({ v: h }))).toBe(false);
     }
+  });
+
+  const text = (v: string) => vectorText("vault.json").replace("{", () => `{"x":${v},`);
+
+  it("rejects numbers a rewrite could change, and leaves digits in strings alone (spec §7)", () => {
+    for (const ok of ["0", "-7", "[1,2]", '"1.5"', '"-0"', '{"1.0":1}', "9007199254740991"])
+      expect(() => VaultDocument.parse(text(ok))).not.toThrow();
+    for (const bad of ["1.0", "-0", "1e2", "[0.5]", '{"a":12345678901234567890}', "1E-2"])
+      expect(() => VaultDocument.parse(text(bad))).toThrow(/plain integer/);
+  });
+
+  it("rejects text that UTF-8 can't hold, in keys and values", () => {
+    for (const bad of ['"\\ud800"', '["\\udfff\\ud800"]', '{"\\ud800":1}'])
+      expect(() => VaultDocument.parse(text(bad))).toThrow(/Unicode/);
+    expect(() => VaultDocument.parse(text('"\\ud83d\\ude00"'))).not.toThrow();
+  });
+
+  it("rejects a repeated key at any depth, however it is escaped (spec §7)", () => {
+    for (const ok of [
+      '{"a":{"a":1},"b":[{"a":1},{"a":1}]}',
+      '["a","a",{"a":"a"}]',
+      '{"a\\"":1,"a":"\\\\"}',
+      '{"a":"{\\"a\\":1,","b":[]}',
+    ])
+      expect(() => VaultDocument.parse(text(ok))).not.toThrow();
+    for (const bad of [
+      '{"a":1,"a":1}',
+      '{"a":1,"\\u0061":2}',
+      '[[{"b":[],"a":{},"b":0}]]',
+      '{"a":"}","a":1}',
+      '{"a\\"":1,"b":[{"c":1}],"a\\"":2}',
+    ])
+      expect(() => VaultDocument.parse(text(bad))).toThrow(/repeats an object key/);
+    // Any key, with any value.
+    fc.assert(
+      fc.property(jsonKey, jsonValue, (k, v) => {
+        const key = JSON.stringify(k);
+        const val = JSON.stringify(v);
+        expect(() => VaultDocument.parse(text(`{${key}:${val}}`))).not.toThrow(/repeats/);
+        expect(() => VaultDocument.parse(text(`{${key}:${val},${key}:0}`))).toThrow(/repeats/);
+      }),
+    );
   });
 
   it("arbitrary bytes give typed errors only", () => {

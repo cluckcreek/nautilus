@@ -9,6 +9,7 @@ import {
   ConflictError,
   NautilusError,
   NotFoundError,
+  type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
@@ -25,7 +26,7 @@ export interface OpRequest {
   key: string;
   body?: Uint8Array;
   etag?: string;
-  opts?: PutOptions | ListOptions;
+  opts?: GetOptions | PutOptions | ListOptions;
 }
 
 export type ParentMessage =
@@ -69,8 +70,8 @@ export class IpcStore implements ObjectStore {
     });
   }
 
-  async get(key: string): Promise<StoredObject> {
-    const v = await this.#call<StoredObject>({ op: "get", key });
+  async get(key: string, opts?: GetOptions): Promise<StoredObject> {
+    const v = await this.#call<StoredObject>({ op: "get", key, ...(opts ? { opts } : {}) });
     return { body: Buffer.from(v.body), etag: v.etag };
   }
   head(key: string): Promise<ObjectInfo | null> {
@@ -99,7 +100,7 @@ export class IpcStore implements ObjectStore {
 export async function serve(store: ObjectStore, r: OpRequest): Promise<unknown> {
   switch (r.op) {
     case "get":
-      return store.get(r.key);
+      return store.get(r.key, r.opts as GetOptions);
     case "head":
       return store.head(r.key);
     case "putIfAbsent":

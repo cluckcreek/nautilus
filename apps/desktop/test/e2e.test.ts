@@ -8,7 +8,13 @@ import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CreateBucketCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  CreateBucketCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { _electron, type ElectronApplication, type Page } from "playwright-core";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -51,14 +57,15 @@ async function close(app: ElectronApplication) {
   open = open.filter((a) => a !== app);
 }
 
+const s3 = new S3Client({
+  endpoint,
+  region: "us-east-1",
+  forcePathStyle: true,
+  credentials: { accessKeyId: "any", secretAccessKey: "any" },
+});
+
 async function newBucket(): Promise<string> {
   const name = `e2e-${Math.random().toString(36).slice(2, 10)}`;
-  const s3 = new S3Client({
-    endpoint,
-    region: "us-east-1",
-    forcePathStyle: true,
-    credentials: { accessKeyId: "any", secretAccessKey: "any" },
-  });
   await s3.send(new CreateBucketCommand({ Bucket: name }));
   return name;
 }
@@ -265,6 +272,94 @@ describe.runIf(enabled)("desktop app", () => {
       " ",
     );
     await typeWords(page, fresh);
+    await unlocked(page);
+    expect(await page.locator(".banner").count()).toBe(0);
+    expect(await page.locator(".facts").textContent()).toContain("Confirmed");
+  });
+
+  it("warns when an old vault.json is put back, and unlocks it only if the user says so", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    let { app, page } = await launch(userData);
+    await connect(page, bucket);
+    const words = await createVault(page);
+    const at = { Bucket: bucket, Key: "vault.json" };
+    const old = await (await s3.send(new GetObjectCommand(at))).Body!.transformToByteArray();
+    await typeWords(page, words); // writes a newer vault.json
+    await unlocked(page);
+    await close(app);
+
+    await s3.send(new PutObjectCommand({ ...at, Body: old }));
+    ({ app, page } = await launch(userData));
+    await unlock(page, "passphrase", PASS);
+    await expect.poll(() => page.getByRole("alert").textContent()).toContain("older than the one");
+    await shot(page, "7-rolled-back");
+    await page.getByRole("button", { name: "I restored this copy myself" }).click();
+    await expect.poll(() => page.getByRole("alert").count()).toBe(0);
+    await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await unlocked(page);
+  });
+
+  it("warns when the vault it knew is gone, and trusts a new one made in its place", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    const { page } = await launch(userData);
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: "vault.json" }));
+
+    await page.reload();
+    await expect.poll(() => page.getByRole("alert").textContent()).toContain("no longer there");
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+  });
+
+  it("says so when the recovery slot was changed behind its back, and replaces it", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    const { page } = await launch(userData);
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+
+    const at = { Bucket: bucket, Key: "vault.json" };
+    const text = await (await s3.send(new GetObjectCommand(at))).Body!.transformToString();
+    const doc = JSON.parse(text);
+    const slot = doc.keySlots.find((s: { type: string }) => s.type === "recovery");
+    const wrapped = Buffer.from(slot.wrappedKey, "base64url");
+    wrapped[60]! ^= 1;
+    slot.wrappedKey = wrapped.toString("base64url");
+    await s3.send(new PutObjectCommand({ ...at, Body: JSON.stringify(doc) }));
+
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+    await expect
+      .poll(() => page.locator(".banner").textContent())
+      .toContain("recovery key may no longer open");
+    expect(await page.locator(".facts").textContent()).toContain("Damaged");
+    await shot(page, "8-damaged-slot");
+    await page.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Your new recovery key");
+    const fresh = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+      " ",
+    );
+    // Giving up changes nothing; going through with it fixes the slot.
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await unlocked(page);
+    expect(await page.locator(".facts").textContent()).toContain("Damaged");
+    await page.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Your new recovery key");
+    const words = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
+      " ",
+    );
+    expect(words).not.toBe(fresh);
+    await typeWords(page, words);
     await unlocked(page);
     expect(await page.locator(".banner").count()).toBe(0);
     expect(await page.locator(".facts").textContent()).toContain("Confirmed");

@@ -3,6 +3,7 @@ import {
   ARGON2_BOUNDS,
   calibrateArgon2,
   checkArgon2Params,
+  checkDeviceMemory,
   normalizePassphrase,
 } from "../src/index.js";
 import { errorName } from "./helpers.js";
@@ -13,11 +14,11 @@ const GiB = 1024 * MiB;
 describe("checkArgon2Params", () => {
   it.each([
     [{ opslimit: 2, memlimit: 64 * MiB }, "none"],
-    [{ opslimit: 16, memlimit: 4 * GiB }, "none"],
+    [{ opslimit: 10, memlimit: GiB }, "none"],
     [{ opslimit: 1, memlimit: 256 * MiB }, "FormatError"],
-    [{ opslimit: 17, memlimit: 256 * MiB }, "FormatError"],
+    [{ opslimit: 11, memlimit: 256 * MiB }, "FormatError"],
     [{ opslimit: 3, memlimit: 64 * MiB - 1024 }, "FormatError"],
-    [{ opslimit: 3, memlimit: 4 * GiB + 1024 }, "FormatError"],
+    [{ opslimit: 3, memlimit: GiB + 1024 }, "FormatError"],
     [{ opslimit: 3, memlimit: 256 * MiB + 1 }, "FormatError"],
     [{ opslimit: 3.5, memlimit: 256 * MiB }, "FormatError"],
   ])("%o → %s", async (p, expected) => {
@@ -25,12 +26,20 @@ describe("checkArgon2Params", () => {
   });
 });
 
+describe("checkDeviceMemory", () => {
+  it("refuses parameters needing over half the device's RAM", async () => {
+    const p = { opslimit: 3, memlimit: GiB };
+    expect(await errorName(() => checkDeviceMemory(p, 2 * GiB))).toBe("none");
+    expect(await errorName(() => checkDeviceMemory(p, 2 * GiB - 1))).toBe("UnsupportedError");
+  });
+});
+
 describe("calibrateArgon2", () => {
   const fixed = (ms: number) => async () => ms;
   it("raises opslimit until about the target time", async () => {
     expect(
-      await calibrateArgon2({ targetMs: 1000, totalMemory: 16 * GiB, measure: fixed(250) }),
-    ).toEqual({ opslimit: 12, memlimit: 256 * MiB });
+      await calibrateArgon2({ targetMs: 1000, totalMemory: 16 * GiB, measure: fixed(400) }),
+    ).toEqual({ opslimit: 7, memlimit: 256 * MiB });
   });
   it("never goes below the default or above the maximum", async () => {
     expect((await calibrateArgon2({ totalMemory: 16 * GiB, measure: fixed(5000) })).opslimit).toBe(

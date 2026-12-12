@@ -1,6 +1,6 @@
 import { totalmem } from "node:os";
 import sodium from "sodium-native";
-import { FormatError } from "../errors.js";
+import { FormatError, UnsupportedError } from "../errors.js";
 import { SecretKey, wipe } from "./secret.js";
 
 export interface Argon2Params {
@@ -14,8 +14,8 @@ const MiB = 1024 * 1024;
 
 /** Reader bounds (spec §5.3). Parameters outside them are rejected before running Argon2id. */
 export const ARGON2_BOUNDS = {
-  opslimit: { min: 2, max: 16 },
-  memlimit: { min: 64 * MiB, max: 4096 * MiB },
+  opslimit: { min: 2, max: 10 },
+  memlimit: { min: 64 * MiB, max: 1024 * MiB },
 } as const;
 
 export const ARGON2_DEFAULTS: Argon2Params = { opslimit: 3, memlimit: 256 * MiB };
@@ -36,6 +36,18 @@ export function checkArgon2Params(p: Argon2Params): void {
   ) {
     throw new FormatError(
       `Argon2id parameters out of bounds (opslimit ${opslimit}, memlimit ${memlimit})`,
+    );
+  }
+}
+
+/**
+ * Refuses parameters that need more than half this device's RAM (spec §5.3): better a clear
+ * error than a machine that swaps itself to a halt on a tampered or foreign vault.json.
+ */
+export function checkDeviceMemory(p: Argon2Params, totalMemory = totalmem()): void {
+  if (p.memlimit > totalMemory / 2) {
+    throw new UnsupportedError(
+      `unlocking needs ${Math.round(p.memlimit / MiB)} MiB of memory, over half of this device's`,
     );
   }
 }

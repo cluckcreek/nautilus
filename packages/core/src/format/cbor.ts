@@ -1,38 +1,34 @@
 import { decode, encode, rfc8949EncodeOptions } from "cborg";
 import { FormatError, UnsupportedError } from "../errors.js";
-import { describeValue } from "./encoding.js";
+import { describeValue, hasLoneSurrogate } from "./encoding.js";
 
 /** Reserved, never a map key (spec §3): a plain JS object can't hold it as data. */
-const RESERVED_KEY = "__proto__";
+export const RESERVED_KEY = "__proto__";
+/** Map keys are shorter than this many UTF-8 bytes (spec §3). */
+export const MAX_KEY_BYTES = 24;
+/** Deepest nesting of arrays and maps; the outermost is level 1 (spec §3). */
+export const MAX_CBOR_DEPTH = 32;
 
-/** Encode with RFC 8949 core deterministic encoding (spec §3). */
+/**
+ * Encode with RFC 8949 core deterministic encoding (spec §3). Throws FormatError for a value the
+ * profile doesn't allow, so that nothing is written that readers must reject.
+ */
 export function cborEncode(value: unknown): Buffer {
-  checkNoReservedKeys(value);
+  checkValues(value, 1);
   return Buffer.from(encode(value, rfc8949EncodeOptions));
-}
-
-function checkNoReservedKeys(root: unknown): void {
-  const stack = [root];
-  while (stack.length) {
-    const x = stack.pop();
-    if (Array.isArray(x)) stack.push(...x);
-    else if (x !== null && typeof x === "object" && !(x instanceof Uint8Array)) {
-      if (Object.hasOwn(x, RESERVED_KEY))
-        throw new FormatError(`CBOR map key ${RESERVED_KEY} is reserved`);
-      stack.push(...Object.values(x));
-    }
-  }
 }
 
 /**
  * Strict decode (spec §3): definite lengths only, no duplicate keys, no floats, no tags,
- * map keys under 24 bytes, and the bytes must be exactly the deterministic encoding of
+ * map keys under 24 bytes, at most 32 levels, and the bytes must be exactly the deterministic encoding of
  * the decoded value.
  */
 export function cborDecode(bytes: Uint8Array): unknown {
+  // As a plain Uint8Array, so that cborg copies byte strings out; from a Buffer it returns views.
+  const data = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length);
   let value: unknown;
   try {
-    value = decode(bytes, {
+    value = decode(data, {
       strict: true,
       rejectDuplicateMapKeys: true,
       allowIndefinite: false,
@@ -44,27 +40,38 @@ export function cborDecode(bytes: Uint8Array): unknown {
   } catch (e) {
     throw new FormatError(`invalid CBOR: ${(e as Error).message}`, { cause: e });
   }
-  checkValues(value);
   if (!cborEncode(value).equals(Buffer.from(bytes))) {
     throw new FormatError("CBOR is not deterministically encoded");
   }
   return value;
 }
 
-function checkValues(x: unknown): void {
+/** Checks a value against the profile of spec §3. Recursion is bounded by the nesting limit. */
+function checkValues(x: unknown, depth: number): void {
   if (typeof x === "number") {
     if (!Number.isSafeInteger(x)) throw new FormatError("CBOR float or unsafe integer");
-  } else if (Array.isArray(x)) {
-    x.forEach(checkValues);
-  } else if (isMap(x)) {
-    for (const [k, v] of Object.entries(x)) {
-      if (Buffer.byteLength(k) >= 24) throw new FormatError("CBOR map key too long");
-      checkValues(v);
-    }
-  } else if (x !== null && typeof x === "object" && !(x instanceof Uint8Array)) {
-    // The only non-plain object cborg can yield here: it turns a "__proto__" map key into
-    // the object's prototype rather than a property.
+    return;
+  }
+  if (typeof x === "string") {
+    // An unpaired surrogate has no UTF-8 encoding; the encoder would quietly replace it.
+    if (hasLoneSurrogate(x)) throw new FormatError("CBOR text is not valid Unicode");
+    return;
+  }
+  if (x === null || typeof x === "boolean" || x instanceof Uint8Array) return;
+  if (typeof x !== "object") throw new FormatError(`CBOR can't hold a ${typeof x}`);
+  if (depth > MAX_CBOR_DEPTH)
+    throw new FormatError(`CBOR nests deeper than ${MAX_CBOR_DEPTH} levels`);
+  if (Array.isArray(x)) {
+    for (const v of x) checkValues(v, depth + 1);
+    return;
+  }
+  // cborg turns a "__proto__" map key into the object's prototype rather than a property.
+  if (!isMap(x) || Object.hasOwn(x, RESERVED_KEY))
     throw new FormatError(`CBOR map key ${RESERVED_KEY} is reserved`);
+  for (const [k, v] of Object.entries(x)) {
+    if (Buffer.byteLength(k) >= MAX_KEY_BYTES) throw new FormatError("CBOR map key too long");
+    if (hasLoneSurrogate(k)) throw new FormatError("CBOR map key is not valid Unicode");
+    checkValues(v, depth + 1);
   }
 }
 

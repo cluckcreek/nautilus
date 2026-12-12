@@ -32,9 +32,12 @@ export const methods = {
   confirmRecovery: z.tuple([words]),
   unlockWithPassphrase: z.tuple([passphrase]),
   unlockWithRecoveryWords: z.tuple([words]),
+  /** The user expected the vault.json that was just refused: let the next unlock open that one. */
+  acceptVaultChange: z.tuple([]),
   newRecoveryKey: z.tuple([]),
   confirmNewRecoveryKey: z.tuple([words]),
-  discardNewRecoveryKey: z.tuple([]),
+  /** Gives up on a new recovery key, and finds out whether it had been saved after all. */
+  cancelNewRecoveryKey: z.tuple([]),
   lock: z.tuple([]),
 } as const;
 
@@ -44,9 +47,17 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 const _namesMatch: Same<Method, (typeof METHOD_NAMES)[number]> = true;
 void _namesMatch;
 
+/**
+ * What became of a new recovery key the user gave up on: the old one still works, the new one had
+ * replaced it already, or the vault locked before Nautilus could tell.
+ */
+export type CancelOutcome = "unchanged" | "replaced" | "unknown";
+
 export interface VaultInfo {
   vaultId: string;
   recoveryConfirmed: boolean;
+  /** Something other than Nautilus changed the key slot of this secret (spec §7.3). */
+  damaged: { passphrase: boolean; recovery: boolean };
   devices: { name: string; thisDevice: boolean }[];
 }
 
@@ -56,7 +67,8 @@ export type AppState =
   | { stage: "connect" }
   /** Connected, but the bucket couldn't be reached right now. */
   | { stage: "unreachable"; bucket: string; region: string; message: string }
-  | { stage: "create"; bucket: string; region: string }
+  /** `vanished`: this computer had opened a vault in this bucket, and its vault.json is gone. */
+  | { stage: "create"; bucket: string; region: string; vanished: boolean }
   | { stage: "unlock"; bucket: string; region: string }
   | { stage: "unlocked"; bucket: string; region: string; vault: VaultInfo };
 
@@ -70,9 +82,10 @@ export interface Results {
   confirmRecovery: AppState;
   unlockWithPassphrase: AppState;
   unlockWithRecoveryWords: AppState;
+  acceptVaultChange: void;
   newRecoveryKey: { recoveryWords: string };
   confirmNewRecoveryKey: AppState;
-  discardNewRecoveryKey: void;
+  cancelNewRecoveryKey: { outcome: CancelOutcome; state: AppState };
   lock: AppState;
 }
 

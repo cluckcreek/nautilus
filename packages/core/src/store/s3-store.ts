@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -7,9 +8,16 @@ import {
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
-import { ConflictError, NautilusError, NotFoundError } from "../errors.js";
+import {
+  ConflictError,
+  FormatError,
+  NautilusError,
+  NotFoundError,
+  RequestRefusedError,
+} from "../errors.js";
 import {
   OCTET_STREAM,
+  type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
@@ -41,7 +49,7 @@ export interface S3StoreOptions {
 interface AwsError {
   name?: string;
   Code?: string;
-  $metadata?: { httpStatusCode?: number };
+  $metadata?: { httpStatusCode?: number; attempts?: number };
 }
 
 function status(e: unknown): number | undefined {
@@ -59,7 +67,11 @@ function mapError(e: unknown, key: string): never {
   }
   if (s === 404 || code === "NoSuchKey" || code === "NotFound")
     throw new NotFoundError(`no such key: ${key}`, { cause: e });
-  throw new NautilusError(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
+  // A 4xx answer to the only attempt proves nothing was written. After an SDK retry it doesn't:
+  // an earlier attempt may have landed. 408 and 429 ask to try again, so they prove nothing either.
+  const refused = s !== undefined && s >= 400 && s < 500 && s !== 408 && s !== 429 && s !== 409;
+  const E = refused && err.$metadata?.attempts === 1 ? RequestRefusedError : NautilusError;
+  throw new E(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
 }
 
 /** ObjectStore over Amazon S3 (AWS SDK v3). Single-part PUTs; multipart arrives with packs in M1. */
@@ -76,10 +88,16 @@ export class S3Store implements ObjectStore {
     this.#client = opts.client ?? new S3Client(config);
   }
 
-  async get(key: string): Promise<StoredObject> {
+  async get(key: string, opts?: GetOptions): Promise<StoredObject> {
     try {
       const r = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: key }));
       if (!r.Body || !r.ETag) throw new NautilusError(`S3 returned no body or ETag for ${key}`);
+      // HTTP holds the body to ContentLength, so checking it bounds what we read into memory.
+      const max = opts?.maxBytes;
+      if (max !== undefined && !(r.ContentLength !== undefined && r.ContentLength <= max)) {
+        (r.Body as Readable).destroy();
+        throw new FormatError(`${key} is larger than ${max} bytes`);
+      }
       return { body: Buffer.from(await r.Body.transformToByteArray()), etag: r.ETag };
     } catch (e) {
       if (e instanceof NautilusError) throw e;

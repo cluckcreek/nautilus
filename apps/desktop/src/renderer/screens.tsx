@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import type { AppState } from "../shared/api.js";
-import { call, explain } from "./bridge.js";
-import { MIN_SCORE, strength } from "./strength.js";
+import { BridgeError, call, CANT_TELL, explain } from "./bridge.js";
+import { MIN_SCORE, strength, suggestPassphrase } from "./strength.js";
 
 type SetState = (s: AppState) => void;
 
@@ -18,6 +18,14 @@ function Page({ title, lead, children }: { title: string; lead?: ReactNode; chil
 function ErrorLine({ text }: { text: string | null }) {
   return text ? (
     <p className="error" role="alert">
+      {text}
+    </p>
+  ) : null;
+}
+
+function Notice({ text }: { text: string | null }) {
+  return text ? (
+    <p className="banner" role="status">
       {text}
     </p>
   ) : null;
@@ -199,10 +207,17 @@ export function Unreachable({
 
 // ---- create vault ----
 
-export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppState) => void }) {
+export function CreateVault({
+  vanished,
+  onCreated,
+}: {
+  vanished: boolean;
+  onCreated: (words: string, s: AppState) => void;
+}) {
   const [pass, setPass] = useState("");
   const [again, setAgain] = useState("");
   const [understood, setUnderstood] = useState(false);
+  const [suggestion, setSuggestion] = useState(() => suggestPassphrase());
   const s = useMemo(() => strength(pass), [pass]);
   const { busy, error, run } = useAction();
   const strongEnough = s.score >= MIN_SCORE;
@@ -215,7 +230,7 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
         const r = await call("createVault", pass);
         onCreated(r.recoveryWords, r.state);
       },
-      (err) => explain(err, "other"),
+      (err) => explain(err, "create"),
     );
   };
 
@@ -224,7 +239,30 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
       title="Create your vault"
       lead="Your passphrase encrypts everything before it leaves this computer. Nobody, including AWS and the Nautilus project, can reset it."
     >
+      {vanished && (
+        <div className="banner" role="alert">
+          <p>
+            <b>The vault this computer opened before is no longer there.</b> Someone deleted its
+            vault file from the bucket, though the backups themselves may still be there. If you
+            didn't expect this, don't create a new vault here: restore the file from a copy of the
+            bucket, or contact whoever manages your AWS account.
+          </p>
+        </div>
+      )}
       <form onSubmit={submit} className="form">
+        <div className="suggestion">
+          <p>
+            We suggest this one. It was picked at random just now, which is much harder to guess
+            than anything a person makes up. Write it down or save it in a password manager, then
+            type it below.
+          </p>
+          <p className="mono" data-testid="suggested-passphrase">
+            {suggestion}
+          </p>
+          <button type="button" className="link" onClick={() => setSuggestion(suggestPassphrase())}>
+            Suggest another
+          </button>
+        </div>
         <label>
           Passphrase
           <input
@@ -243,7 +281,7 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
           {pass && (
             <span>
               {s.label}
-              {s.hint && !strongEnough ? `: ${s.hint}` : ""}
+              {strongEnough ? "" : `: ${s.hint ?? "Make it longer, or use the suggested one."}`}
             </span>
           )}
         </div>
@@ -292,7 +330,7 @@ export function RecoveryWords({
   words: string;
   replacing: boolean;
   onConfirm: (typed: string) => Promise<void>;
-  onCancel?: () => void;
+  onCancel?: () => Promise<void>;
 }) {
   const [step, setStep] = useState<"show" | "type">("show");
   const [typed, setTyped] = useState("");
@@ -310,11 +348,19 @@ export function RecoveryWords({
             <li key={i}>{w}</li>
           ))}
         </ol>
+        <ErrorLine text={error} />
         <div className="row">
-          <button className="primary" onClick={() => setStep("type")}>
+          <button className="primary" onClick={() => setStep("type")} disabled={busy}>
             I've written them down
           </button>
-          {onCancel && <button onClick={onCancel}>Cancel</button>}
+          {onCancel && (
+            <button
+              disabled={busy}
+              onClick={() => void run(onCancel, (err) => explain(err, "newWords"))}
+            >
+              Cancel
+            </button>
+          )}
         </div>
       </Page>
     );
@@ -334,7 +380,7 @@ export function RecoveryWords({
           e.preventDefault();
           void run(
             () => onConfirm(typed),
-            (err) => explain(err, "words"),
+            (err) => explain(err, replacing ? "newWords" : "words"),
           );
         }}
       >
@@ -362,9 +408,10 @@ export function RecoveryWords({
 
 // ---- unlock ----
 
-export function Unlock({ onState }: { onState: SetState }) {
+export function Unlock({ onState, notice }: { onState: SetState; notice: string | null }) {
   const [mode, setMode] = useState<"passphrase" | "words">("passphrase");
   const [value, setValue] = useState("");
+  const [changed, setChanged] = useState<"rolled-back" | "cant-tell" | null>(null);
   const { busy, error, run, setError } = useAction();
 
   const submit = (e: FormEvent) => {
@@ -376,7 +423,11 @@ export function Unlock({ onState }: { onState: SetState }) {
             ? await call("unlockWithPassphrase", value)
             : await call("unlockWithRecoveryWords", value),
         ),
-      (err) => explain(err, mode === "passphrase" ? "passphrase" : "words"),
+      (err) => {
+        const rollback = err instanceof BridgeError && err.name === "RollbackError";
+        setChanged(!rollback ? null : CANT_TELL.test(err.message) ? "cant-tell" : "rolled-back");
+        return explain(err, mode === "passphrase" ? "passphrase" : "words");
+      },
     );
   };
   const switchTo = (m: typeof mode) => {
@@ -387,6 +438,7 @@ export function Unlock({ onState }: { onState: SetState }) {
 
   return (
     <Page title="Unlock your vault">
+      <Notice text={notice} />
       <form onSubmit={submit} className="form">
         {mode === "passphrase" ? (
           <label>
@@ -417,6 +469,25 @@ export function Unlock({ onState }: { onState: SetState }) {
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Unlocking…" : "Unlock"}
         </button>
+        {changed && error && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void run(
+                async () => {
+                  await call("acceptVaultChange");
+                  setChanged(null);
+                },
+                (e) => explain(e, "other"),
+              )
+            }
+          >
+            {changed === "cant-tell"
+              ? "I expected this. Let me unlock it"
+              : "I restored this copy myself. Let me unlock it"}
+          </button>
+        )}
         <button
           type="button"
           className="link"
@@ -433,10 +504,12 @@ export function Unlock({ onState }: { onState: SetState }) {
 
 export function Home({
   state,
+  notice,
   onState,
   onReplaceRecovery,
 }: {
   state: Extract<AppState, { stage: "unlocked" }>;
+  notice: string | null;
   onState: SetState;
   onReplaceRecovery: () => void;
 }) {
@@ -444,12 +517,29 @@ export function Home({
   const { vault } = state;
   return (
     <Page title="Your vault is unlocked">
-      {!vault.recoveryConfirmed && (
+      <Notice text={notice} />
+      {vault.damaged.passphrase && (
         <div className="banner" role="alert">
           <p>
-            <b>Your recovery key was never confirmed.</b> Backups won't start until it is. Make a
-            new recovery key and write it down.
+            <b>Your passphrase may no longer open this vault.</b> Something other than Nautilus
+            changed the part of the vault file it needs. Make sure you have your recovery key.
           </p>
+        </div>
+      )}
+      {!vault.recoveryConfirmed && (
+        <div className="banner" role="alert">
+          {vault.damaged.recovery ? (
+            <p>
+              <b>Your recovery key may no longer open this vault.</b> Something other than Nautilus
+              changed the part of the vault file it needs. Make a new recovery key and write it
+              down. Backups won't start until you do.
+            </p>
+          ) : (
+            <p>
+              <b>Your recovery key was never confirmed.</b> Backups won't start until it is. Make a
+              new recovery key and write it down.
+            </p>
+          )}
           <button className="primary" onClick={onReplaceRecovery} disabled={busy}>
             Make a new recovery key
           </button>
@@ -474,7 +564,13 @@ export function Home({
           </ul>
         </dd>
         <dt>Recovery key</dt>
-        <dd>{vault.recoveryConfirmed ? "Confirmed" : "Not confirmed"}</dd>
+        <dd>
+          {vault.damaged.recovery
+            ? "Damaged"
+            : vault.recoveryConfirmed
+              ? "Confirmed"
+              : "Not confirmed"}
+        </dd>
       </dl>
       <ErrorLine text={error} />
       <div className="row">

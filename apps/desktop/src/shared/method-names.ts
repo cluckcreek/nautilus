@@ -9,9 +9,10 @@ export const METHOD_NAMES = [
   "confirmRecovery",
   "unlockWithPassphrase",
   "unlockWithRecoveryWords",
+  "acceptVaultChange",
   "newRecoveryKey",
   "confirmNewRecoveryKey",
-  "discardNewRecoveryKey",
+  "cancelNewRecoveryKey",
   "lock",
 ] as const;
 

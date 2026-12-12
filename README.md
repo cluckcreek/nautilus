@@ -73,6 +73,7 @@ pnpm typecheck
 pnpm lint
 pnpm vectors       # regenerate docs/format/test-vectors (output is deterministic)
 pnpm vectors:verify
+pnpm vectors:crosscheck  # the same vectors again in Python, with other libraries
 pnpm cfn:lint      # cfn-lint and checkov on the CloudFormation template
 ```
 

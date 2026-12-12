@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { AppState } from "../shared/api.js";
+import type { AppState, CancelOutcome } from "../shared/api.js";
 import { call, explain } from "./bridge.js";
 import {
   Connect,
@@ -14,9 +14,19 @@ import {
 /** Recovery words on screen: right after creating the vault, or while replacing the key. */
 type ShowingWords = { words: string; replacing: boolean } | null;
 
+/** What the user needs to know after giving up on a new recovery key. */
+const CANCELLED: Record<CancelOutcome, string | null> = {
+  unchanged: null,
+  replaced:
+    "The new recovery key had already been saved. The new words are the ones that work now, and the old ones don't. If you didn't keep the new words, replace the recovery key again.",
+  unknown:
+    "The vault locked before Nautilus could tell whether the new recovery key was saved. Keep both sets of words. Unlocking with each of them shows which one works.",
+};
+
 export function App() {
   const [state, setState] = useState<AppState | null>(null);
   const [words, setWords] = useState<ShowingWords>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -46,8 +56,11 @@ export function App() {
         }}
         {...(words.replacing
           ? {
-              onCancel: () => {
-                void call("discardNewRecoveryKey");
+              onCancel: async () => {
+                // If an earlier try may have gone through, this finds out, or throws.
+                const r = await call("cancelNewRecoveryKey");
+                setNotice(CANCELLED[r.outcome]);
+                setState(r.state);
                 setWords(null);
               },
             }
@@ -65,6 +78,7 @@ export function App() {
     case "create":
       return (
         <CreateVault
+          vanished={state.vanished}
           onCreated={(w, s) => {
             setState(s);
             setWords({ words: w, replacing: false });
@@ -72,15 +86,19 @@ export function App() {
         />
       );
     case "unlock":
-      return <Unlock onState={setState} />;
+      return <Unlock onState={setState} notice={notice} />;
     case "unlocked":
       return (
         <Home
           state={state}
+          notice={notice}
           onState={setState}
           onReplaceRecovery={() =>
             void call("newRecoveryKey").then(
-              (r) => setWords({ words: r.recoveryWords, replacing: true }),
+              (r) => {
+                setNotice(null);
+                setWords({ words: r.recoveryWords, replacing: true });
+              },
               (e) => setError(explain(e, "other")),
             )
           }

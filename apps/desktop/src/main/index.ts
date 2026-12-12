@@ -24,6 +24,8 @@ import {
   SecretKey,
   SecretNames,
   type AwsCredentials,
+  type DocumentId,
+  type VaultAnchor,
 } from "@nautilus/core";
 import {
   CHANNEL,
@@ -35,9 +37,9 @@ import {
   type Result,
   type Results,
 } from "../shared/api.js";
-import type { DeviceInfo, StorageConfig } from "../shared/core-protocol.js";
+import type { DeviceInfo, Known, StorageConfig } from "../shared/core-protocol.js";
 import { ConfigFile } from "./config.js";
-import { CoreHost } from "./core-host.js";
+import { CoreError, CoreHost } from "./core-host.js";
 import { SafeStorageSecretStore } from "./secret-store.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -132,7 +134,7 @@ function lockDownSessions(): void {
 let secrets: SafeStorageSecretStore;
 let config: ConfigFile;
 let keychainProblem: string | null = null;
-const core = new CoreHost(join(here, "core.js"));
+const core = new CoreHost(join(here, "core.js"), remember);
 let configured = false;
 let window: BrowserWindow | null = null;
 
@@ -170,6 +172,54 @@ async function device(): Promise<DeviceInfo> {
   }
 }
 
+/** The anchor saves in progress, one after another. */
+let saving: Promise<void> = Promise.resolve();
+
+/**
+ * Saves what vault.json looked like, so an older copy is noticed next time (spec §7.5). Replies come
+ * in concurrently, so this never goes back to a lower revision, except to the document the user
+ * accepted, and saves only for the bucket the anchor came from.
+ */
+function remember(anchor: VaultAnchor, bucket: string): Promise<void> {
+  const save = async () => {
+    const c = await config.load();
+    const seen = c.storage?.seen;
+    if (c.storage?.bucket !== bucket) return;
+    const isAccepted =
+      accepted?.vaultId === anchor.vaultId && accepted.bodyHash === anchor.bodyHash;
+    // A vault the user just created in place of one that disappeared.
+    const isCreated = replacing !== undefined && anchor.vaultId !== replacing;
+    if (seen && !isAccepted && !isCreated) {
+      if (seen.vaultId === anchor.vaultId && anchor.rev <= seen.rev) return;
+      // Another vault only replaces the anchor once the user accepted it, which the check above
+      // allowed. Core refuses it otherwise, so it can't get here.
+      if (seen.vaultId !== anchor.vaultId) return;
+    }
+    await config.save({ ...c, storage: { ...c.storage, seen: anchor } });
+  };
+  const run = saving.then(save);
+  saving = run.catch(() => {});
+  return run;
+}
+
+/** The vault.json the last unlock refused as rolled back or foreign, and the one the user accepted. */
+let refused: DocumentId | undefined;
+let accepted: DocumentId | undefined;
+/** While a vault is being created: the vault ID of the one this device remembers, if any. */
+let replacing: string | undefined;
+
+/** Runs an unlock with what this device knows, keeping track of a refused document. */
+async function unlock(run: (known: Known) => Promise<void>): Promise<AppState> {
+  try {
+    await run({ anchor: (await config.load()).storage?.seen, accept: accepted });
+  } catch (e) {
+    refused = e instanceof CoreError ? e.refused : undefined;
+    throw e;
+  }
+  refused = accepted = undefined;
+  return state();
+}
+
 async function state(): Promise<AppState> {
   if (keychainProblem) return { stage: "no-keychain", message: keychainProblem };
   const c = await config.load();
@@ -183,7 +233,8 @@ async function state(): Promise<AppState> {
   const vault = await core.call("status");
   if (vault) return { stage: "unlocked", bucket, region, vault };
   try {
-    return { stage: (await core.call("hasVault")) ? "unlock" : "create", bucket, region };
+    if (await core.call("hasVault")) return { stage: "unlock", bucket, region };
+    return { stage: "create", bucket, region, vanished: c.storage.seen !== undefined };
   } catch (e) {
     return { stage: "unreachable", bucket, region, message: (e as Error).message };
   }
@@ -227,6 +278,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   },
 
   async disconnect() {
+    refused = accepted = undefined;
     await core.call("configure", null);
     configured = false;
     await secrets.delete(SecretNames.AwsCredentials);
@@ -237,8 +289,14 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   },
 
   async createVault(passphrase) {
-    const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
-    return { recoveryWords: r.recoveryWords, state: await state() };
+    // The user was warned if this replaces a vault this computer knew (state's `vanished`).
+    replacing = (await config.load()).storage?.seen?.vaultId ?? "";
+    try {
+      const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
+      return { recoveryWords: r.recoveryWords, state: await state() };
+    } finally {
+      replacing = undefined;
+    }
   },
 
   async confirmRecovery(words) {
@@ -247,13 +305,18 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   },
 
   async unlockWithPassphrase(passphrase) {
-    await core.call("unlockWithPassphrase", passphrase, await device());
-    return state();
+    const d = await device();
+    return unlock((known) => core.call("unlockWithPassphrase", passphrase, d, known));
   },
 
   async unlockWithRecoveryWords(words) {
-    await core.call("unlockWithRecoveryWords", words, await device());
-    return state();
+    const d = await device();
+    return unlock((known) => core.call("unlockWithRecoveryWords", words, d, known));
+  },
+
+  async acceptVaultChange() {
+    // Only the document the user was asked about. If it changes again, they are asked again.
+    accepted = refused;
   },
 
   newRecoveryKey: () => core.call("newRecoveryKey"),
@@ -263,7 +326,9 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     return state();
   },
 
-  discardNewRecoveryKey: () => core.call("discardNewRecoveryKey"),
+  async cancelNewRecoveryKey() {
+    return { outcome: await core.call("cancelNewRecoveryKey"), state: await state() };
+  },
 
   async lock() {
     await core.call("lock");

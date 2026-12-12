@@ -1,4 +1,5 @@
 import { utilityProcess, type UtilityProcess } from "electron";
+import type { DocumentId, VaultAnchor } from "@nautilus/core";
 import type { ErrorInfo } from "../shared/api.js";
 import type {
   CoreCalls,
@@ -9,7 +10,11 @@ import type {
 } from "../shared/core-protocol.js";
 
 export class CoreError extends Error {
-  constructor(info: ErrorInfo) {
+  constructor(
+    info: ErrorInfo,
+    /** With a RollbackError: the vault.json that was refused. */
+    readonly refused?: DocumentId,
+  ) {
     super(info.message);
     this.name = info.name;
   }
@@ -25,18 +30,28 @@ export class CoreHost {
   #pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
   #config: StorageConfig | null = null;
 
-  constructor(readonly entry: string) {}
+  constructor(
+    readonly entry: string,
+    /** Saves the anchor that came with a reply. It runs before the caller gets the reply. */
+    readonly saveAnchor: (a: VaultAnchor, bucket: string) => Promise<void>,
+  ) {}
+
+  async #receive(m: CoreResponse): Promise<void> {
+    const p = this.#pending.get(m.id);
+    if (!p) return;
+    this.#pending.delete(m.id);
+    let saveError: Error | undefined;
+    if (m.anchor && m.bucket)
+      await this.saveAnchor(m.anchor, m.bucket).catch((e: Error) => (saveError = e));
+    if (!m.ok) p.reject(new CoreError(m.error, m.refused));
+    else if (saveError) p.reject(saveError);
+    else p.resolve(m.value);
+  }
 
   #start(): UtilityProcess {
     if (this.#child) return this.#child;
     const child = utilityProcess.fork(this.entry, [], { serviceName: "Nautilus core" });
-    child.on("message", (m: CoreResponse) => {
-      const p = this.#pending.get(m.id);
-      if (!p) return;
-      this.#pending.delete(m.id);
-      if (m.ok) p.resolve(m.value);
-      else p.reject(new CoreError(m.error));
-    });
+    child.on("message", (m: CoreResponse) => void this.#receive(m));
     child.on("exit", (code) => {
       this.#child = null;
       for (const p of this.#pending.values())

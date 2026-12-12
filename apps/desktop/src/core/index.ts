@@ -10,10 +10,12 @@ import {
   createVault,
   openVault,
   randomBytes,
+  RollbackError,
   S3Store,
   VAULT_JSON_KEY,
   type PendingRecoveryKey,
   type UnlockedVault,
+  type VaultAnchor,
 } from "@nautilus/core";
 import type { VaultInfo } from "../shared/api.js";
 import type {
@@ -23,6 +25,7 @@ import type {
   CoreResponse,
   CoreResults,
   DeviceInfo,
+  Known,
   StorageConfig,
 } from "../shared/core-protocol.js";
 
@@ -30,6 +33,10 @@ let store: S3Store | null = null;
 let vault: UnlockedVault | null = null;
 let deviceId: string | null = null;
 let pending: PendingRecoveryKey | null = null;
+/** The anchor of the last vault opened in this bucket. It outlives the open vault. */
+let anchor: VaultAnchor | null = null;
+/** The bucket `store`, `vault` and `anchor` belong to. */
+let bucket: string | null = null;
 
 const storeFor = (c: StorageConfig) =>
   new S3Store({
@@ -50,7 +57,9 @@ function needVault(): UnlockedVault {
 }
 
 function info(v: UnlockedVault): VaultInfo {
+  const damaged = (type: string) => v.damagedSlots.some((s) => s.type === type);
   return {
+    damaged: { passphrase: damaged("passphrase"), recovery: damaged("recovery") },
     vaultId: v.vaultId.toString("hex"),
     recoveryConfirmed: v.recoveryConfirmed,
     devices: v.body.devices
@@ -59,7 +68,12 @@ function info(v: UnlockedVault): VaultInfo {
   };
 }
 
+function noteAnchor(): void {
+  if (vault) anchor = vault.anchor;
+}
+
 function lock(): void {
+  noteAnchor();
   pending?.discard();
   pending = null;
   vault?.lock();
@@ -77,17 +91,40 @@ async function register(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   });
 }
 
-async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<VaultInfo> {
+/**
+ * Unlocks the vault in the current bucket. Calls run concurrently, so if the user switches buckets
+ * meanwhile, the vault is locked again rather than installed for the wrong bucket.
+ */
+async function unlockWith(
+  known: Known,
+  how: (v: Awaited<ReturnType<typeof openVault>>) => Promise<UnlockedVault>,
+): Promise<UnlockedVault> {
+  const s = needStore();
+  const v = await how(await openVault(s, known));
+  if (s !== store) {
+    v.lock();
+    throw new Error("the bucket changed while the vault was being unlocked");
+  }
+  return v;
+}
+
+async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   lock();
   vault = v;
-  await register(v, d);
-  return info(v);
+  try {
+    await register(v, d);
+  } catch (e) {
+    lock(); // the user is told it failed, so don't leave it open
+    throw e;
+  }
 }
 
 const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults[M]> } = {
   async configure(c) {
     lock();
+    anchor = null;
     store = c ? storeFor(c) : null;
+    bucket = c ? c.bucket : null;
   },
 
   async probe(c) {
@@ -115,22 +152,30 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
 
   async create(passphrase, device, fastKdf) {
     const kdf = fastKdf ? ARGON2_TEST_PARAMS : await calibrateArgon2();
-    const { vault: v, recoveryWords } = await createVault({ store: needStore(), passphrase, kdf });
-    return { recoveryWords, vault: await unlocked(v, device) };
+    const s = needStore();
+    const { vault: v, recoveryWords } = await createVault({ store: s, passphrase, kdf });
+    if (s !== store) {
+      v.lock();
+      throw new Error("the bucket changed while the vault was being created");
+    }
+    lock();
+    vault = v;
+    // The vault exists now, so the user must get to see the words whatever happens. If this fails,
+    // the next unlock registers the device.
+    await register(v, device).catch(() => {});
+    return { recoveryWords };
   },
 
   async confirmRecovery(words) {
-    const v = needVault();
-    await v.confirmRecovery(words);
-    return info(v);
+    await needVault().confirmRecovery(words);
   },
 
-  async unlockWithPassphrase(passphrase, device) {
-    return unlocked(await (await openVault(needStore())).unlockWithPassphrase(passphrase), device);
+  async unlockWithPassphrase(passphrase, device, known) {
+    await unlocked(await unlockWith(known, (l) => l.unlockWithPassphrase(passphrase)), device);
   },
 
-  async unlockWithRecoveryWords(words, device) {
-    return unlocked(await (await openVault(needStore())).unlockWithRecoveryWords(words), device);
+  async unlockWithRecoveryWords(words, device, known) {
+    await unlocked(await unlockWith(known, (l) => l.unlockWithRecoveryWords(words)), device);
   },
 
   async newRecoveryKey() {
@@ -140,15 +185,16 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
   },
 
   async confirmNewRecoveryKey(words) {
-    if (!pending) throw new AuthError("no new recovery key is waiting to be confirmed");
+    if (!pending) throw new AuthError("the vault is locked");
     await pending.confirm(words);
     pending = null;
-    return info(needVault());
   },
 
-  async discardNewRecoveryKey() {
-    pending?.discard();
+  async cancelNewRecoveryKey() {
+    if (!pending) return "unknown"; // the vault locked, perhaps after a confirm that got no answer
+    const { replaced } = await pending.cancel();
     pending = null;
+    return replaced ? "replaced" : "unchanged";
   },
 
   async lock() {
@@ -165,7 +211,17 @@ port.on("message", async ({ data }: { data: CoreRequest }) => {
     reply = { id: data.id, ok: true, value: await h(...data.args) };
   } catch (e) {
     const err = e instanceof Error ? e : new Error(String(e));
-    reply = { id: data.id, ok: false, error: { name: err.name, message: err.message } };
+    reply = {
+      id: data.id,
+      ok: false,
+      error: { name: err.name, message: err.message },
+      ...(err instanceof RollbackError ? { refused: err.refused } : {}),
+    };
+  }
+  noteAnchor();
+  if (anchor && bucket) {
+    reply.anchor = anchor;
+    reply.bucket = bucket;
   }
   port.postMessage(reply);
 });

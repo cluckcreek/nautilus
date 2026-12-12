@@ -2,6 +2,10 @@
  * The only way the engine talks to storage. There is deliberately no unconditional put:
  * every object is created with If-None-Match (immutable objects) or replaced with If-Match
  * (vault.json only), as spec §7.4 and §13 require.
+ *
+ * A write that throws ConflictError or RequestRefusedError was not applied by this call, though an
+ * earlier attempt the store made may have been (ConflictError). Any other error leaves it open
+ * whether the write was applied, or still will be.
  */
 export interface ObjectInfo {
   key: string;
@@ -16,6 +20,11 @@ export interface StoredObject {
   etag: string;
 }
 
+export interface GetOptions {
+  /** Throw FormatError, without downloading the body, if the object is larger than this. */
+  maxBytes?: number;
+}
+
 export interface PutOptions {
   /** Defaults to application/octet-stream (spec §13). */
   contentType?: string;
@@ -28,7 +37,7 @@ export interface ListOptions {
 
 export interface ObjectStore {
   /** Throws NotFoundError if the key doesn't exist. */
-  get(key: string): Promise<StoredObject>;
+  get(key: string, opts?: GetOptions): Promise<StoredObject>;
   /** Returns null if the key doesn't exist. */
   head(key: string): Promise<ObjectInfo | null>;
   /** Creates the object. Throws ConflictError if the key already exists. */
