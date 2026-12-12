@@ -1,0 +1,225 @@
+{
+  "description": "CBOR items, in hex, that the profile in spec §3 accepts or rejects. Cases under bodies are decoded as a CBOR body, which must carry v = 1 (§14).",
+  "accepted": [
+    {
+      "label": "0",
+      "hex": "00"
+    },
+    {
+      "label": "largest one-byte integer, 23",
+      "hex": "17"
+    },
+    {
+      "label": "24",
+      "hex": "1818"
+    },
+    {
+      "label": "2^53 - 1",
+      "hex": "1b001fffffffffffff"
+    },
+    {
+      "label": "-(2^53 - 1)",
+      "hex": "3b001ffffffffffffe"
+    },
+    {
+      "label": "false, true, null",
+      "hex": "83f4f5f6"
+    },
+    {
+      "label": "empty text, bytes, array, map",
+      "hex": "84604080a0"
+    },
+    {
+      "label": "keys sorted by encoding: shorter first",
+      "hex": "a261620162616102"
+    },
+    {
+      "label": "key of 23 bytes",
+      "hex": "a177616161616161616161616161616161616161616161616100"
+    }
+  ],
+  "rejected": [
+    {
+      "label": "23 in two bytes",
+      "hex": "1817",
+      "error": "FormatError"
+    },
+    {
+      "label": "255 in three bytes",
+      "hex": "1900ff",
+      "error": "FormatError"
+    },
+    {
+      "label": "65535 in five bytes",
+      "hex": "1a0000ffff",
+      "error": "FormatError"
+    },
+    {
+      "label": "2^32 - 1 in nine bytes",
+      "hex": "1b00000000ffffffff",
+      "error": "FormatError"
+    },
+    {
+      "label": "-1 in two bytes",
+      "hex": "3800",
+      "error": "FormatError"
+    },
+    {
+      "label": "text length in two bytes",
+      "hex": "780161",
+      "error": "FormatError"
+    },
+    {
+      "label": "2^53",
+      "hex": "1b0020000000000000",
+      "error": "FormatError"
+    },
+    {
+      "label": "2^64 - 1",
+      "hex": "1bffffffffffffffff",
+      "error": "FormatError"
+    },
+    {
+      "label": "-(2^53)",
+      "hex": "3b001fffffffffffff",
+      "error": "FormatError"
+    },
+    {
+      "label": "half float 1.0",
+      "hex": "f93c00",
+      "error": "FormatError"
+    },
+    {
+      "label": "double 1.5",
+      "hex": "fb3ff8000000000000",
+      "error": "FormatError"
+    },
+    {
+      "label": "NaN",
+      "hex": "f97e00",
+      "error": "FormatError"
+    },
+    {
+      "label": "undefined",
+      "hex": "f7",
+      "error": "FormatError"
+    },
+    {
+      "label": "simple value 16",
+      "hex": "f0",
+      "error": "FormatError"
+    },
+    {
+      "label": "tag 0 (date string)",
+      "hex": "c06130",
+      "error": "FormatError"
+    },
+    {
+      "label": "tag 2 (bignum)",
+      "hex": "c24101",
+      "error": "FormatError"
+    },
+    {
+      "label": "indefinite-length array",
+      "hex": "9f00ff",
+      "error": "FormatError"
+    },
+    {
+      "label": "indefinite-length map",
+      "hex": "bf616100ff",
+      "error": "FormatError"
+    },
+    {
+      "label": "indefinite-length text",
+      "hex": "7f6161ff",
+      "error": "FormatError"
+    },
+    {
+      "label": "indefinite-length bytes",
+      "hex": "5f4161ff",
+      "error": "FormatError"
+    },
+    {
+      "label": "keys out of order",
+      "hex": "a2616201616102",
+      "error": "FormatError"
+    },
+    {
+      "label": "duplicate key",
+      "hex": "a2616101616102",
+      "error": "FormatError"
+    },
+    {
+      "label": "integer map key",
+      "hex": "a10100",
+      "error": "FormatError"
+    },
+    {
+      "label": "key of 24 bytes",
+      "hex": "a1781861616161616161616161616161616161616161616161616100",
+      "error": "FormatError"
+    },
+    {
+      "label": "key __proto__ with an integer",
+      "hex": "a1695f5f70726f746f5f5f01",
+      "error": "FormatError"
+    },
+    {
+      "label": "key __proto__ with a map",
+      "hex": "a1695f5f70726f746f5f5fa0",
+      "error": "FormatError"
+    },
+    {
+      "label": "key __proto__ with null",
+      "hex": "a1695f5f70726f746f5f5ff6",
+      "error": "FormatError"
+    },
+    {
+      "label": "text that isn't UTF-8",
+      "hex": "61ff",
+      "error": "FormatError"
+    },
+    {
+      "label": "truncated array",
+      "hex": "8200",
+      "error": "FormatError"
+    },
+    {
+      "label": "truncated bytes",
+      "hex": "420a",
+      "error": "FormatError"
+    },
+    {
+      "label": "bytes after the item",
+      "hex": "0000",
+      "error": "FormatError"
+    },
+    {
+      "label": "empty input",
+      "hex": "",
+      "error": "FormatError"
+    }
+  ],
+  "bodies": [
+    {
+      "label": "v = 1",
+      "hex": "a1617601",
+      "error": null
+    },
+    {
+      "label": "v = 2",
+      "hex": "a1617602",
+      "error": "UnsupportedError"
+    },
+    {
+      "label": "no v",
+      "hex": "a1617801",
+      "error": "UnsupportedError"
+    },
+    {
+      "label": "not a map",
+      "hex": "8101",
+      "error": "FormatError"
+    }
+  ]
+}

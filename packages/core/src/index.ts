@@ -24,11 +24,12 @@ export {
   SUBKEY_INFO,
   type Subkeys,
 } from "./crypto/hkdf.js";
-export { chunkId, blake2b256 } from "./crypto/hash.js";
+export { chunkId, blake2b256, gearTable } from "./crypto/hash.js";
 export {
   argon2id,
   calibrateArgon2,
   checkArgon2Params,
+  checkDeviceMemory,
   normalizePassphrase,
   ARGON2_BOUNDS,
   ARGON2_DEFAULTS,
@@ -47,7 +48,10 @@ export {
   MAX_PAYLOAD,
   MIN_ENVELOPE,
   openEnvelope,
+  openRecord,
+  paddedLength,
   sealEnvelope,
+  sealRecord,
   type OpenOptions,
   type SealOptions,
 } from "./format/envelope.js";
@@ -56,6 +60,7 @@ export {
   VaultDocument,
   MAX_VAULT_JSON,
   MAX_VAULT_JSON_DEPTH,
+  MAX_SLOTS_PER_TYPE,
   parsePassphraseKdf,
   SUPPORTED_FEATURES,
   type KeySlotJson,
@@ -66,6 +71,7 @@ export {
   parseVaultBody,
   type DeviceRecord,
   type FileRequestRecord,
+  type SlotRecord,
   type VaultBody,
 } from "./format/vault-body.js";
 
@@ -77,12 +83,15 @@ export {
   UnlockedVault,
   type CreateVaultOptions,
   type CreatedVault,
+  type OpenVaultOptions,
+  type VaultAnchor,
 } from "./vault/vault.js";
 
 export type {
   ObjectStore,
   ObjectInfo,
   StoredObject,
+  GetOptions,
   PutOptions,
   ListOptions,
 } from "./store/object-store.js";

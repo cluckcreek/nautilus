@@ -5,13 +5,18 @@
 import { describe, expect, it } from "vitest";
 import {
   argon2id,
+  cborDecode,
+  checkArgon2Params,
   chunkBindingName,
   chunkId,
   decodeBody,
   deriveSubkeys,
   EnvelopeType,
+  gearTable,
   MemoryStore,
   openEnvelope,
+  openRecord,
+  paddedLength,
   openVault,
   recoveryKek,
   recoveryKeyToWords,
@@ -30,6 +35,7 @@ describe("primitives.json", () => {
   it("derives the subkeys", () => {
     expect(hex(keys.data.bytes)).toBe(prim.subkeys.data);
     expect(hex(keys.chunkId.bytes)).toBe(prim.subkeys.chunkId);
+    expect(hex(keys.chunker.bytes)).toBe(prim.subkeys.chunker);
     expect(hex(keys.meta.bytes)).toBe(prim.subkeys.meta);
     expect(hex(keys.localDb.bytes)).toBe(prim.subkeys.localDb);
   });
@@ -72,6 +78,39 @@ describe("primitives.json", () => {
       expect(hex(chunkId(keyFromHex(c.key), c.type, Buffer.from(c.payload, "hex")))).toBe(c.id);
     },
   );
+});
+
+describe("primitives.json, rules", () => {
+  it("bounds the Argon2id parameters", async () => {
+    for (const c of prim.argon2idBounds)
+      expect(await errorName(() => checkArgon2Params(c))).toBe(c.ok ? "none" : "FormatError");
+  });
+
+  it("derives the chunker's gear table", () => {
+    const table = gearTable(keyFromHex(prim.gearTable.key));
+    expect([...table].map((x) => x.toString(16).padStart(16, "0"))).toEqual(prim.gearTable.entries);
+  });
+
+  it("computes padded lengths", () => {
+    for (const c of prim.paddedLengths) expect(paddedLength(c.type, c.unpadded)).toBe(c.padded);
+  });
+});
+
+describe("cbor.json", () => {
+  const v = vector("cbor.json");
+  const bytes = (c: Json) => Buffer.from(c.hex, "hex");
+  it.each<[unknown, Json]>(v.accepted.map((c: Json) => [c.label, c]))("accepts %s", (_l, c) => {
+    expect(() => cborDecode(bytes(c))).not.toThrow();
+  });
+  it.each<[unknown, Json]>(v.rejected.map((c: Json) => [c.label, c]))(
+    "rejects %s",
+    async (_l, c) => {
+      expect(await errorName(() => cborDecode(bytes(c)))).toBe(c.error);
+    },
+  );
+  it.each<[unknown, Json]>(v.bodies.map((c: Json) => [c.label, c]))("body: %s", async (_l, c) => {
+    expect(await errorName(() => decodeBody(bytes(c), "body"))).toBe(c.error ?? "none");
+  });
 });
 
 describe("envelope.json", () => {
@@ -137,10 +176,29 @@ describe("vault.json", () => {
     );
   });
 
+  it.each<[unknown, Json]>(vector("vault-variants.json").cases.map((c: Json) => [c.label, c]))(
+    "variant: %s",
+    async (_l, c: Json) => {
+      let bytes = c.hex === undefined ? Buffer.from(c.text, "utf8") : Buffer.from(c.hex, "hex");
+      if (c.padToBytes)
+        bytes = Buffer.concat([bytes, Buffer.alloc(c.padToBytes - bytes.length, 0x20)]);
+      const store = new MemoryStore();
+      store.tamper(VAULT_JSON_KEY, bytes);
+      const got = await errorName(async () => {
+        const locked = await openVault(store);
+        const v = await (c.unlock === "passphrase"
+          ? locked.unlockWithPassphrase(inputs.passphrase)
+          : locked.unlockWithRecoveryWords(inputs.recoveryWords));
+        expect(hex(v.keys.meta.bytes)).toBe(prim.subkeys.meta);
+      });
+      expect(got).toBe(c.error ?? "none");
+    },
+  );
+
   it("changing the passphrase keeps unknown fields, unknown slots, the body and the recovery slot", async () => {
     const store = seeded();
     const v = await (await openVault(store)).unlockWithPassphrase(inputs.passphrase);
-    const bodyBefore = v.document.json.body;
+    const before = v.body;
     await v.changePassphrase("a new passphrase", {
       kdf: { opslimit: 2, memlimit: 64 * 1024 * 1024 },
     });
@@ -155,7 +213,14 @@ describe("vault.json", () => {
       "member-x25519",
     ]);
     expect(after.keySlots[2].recipient).toBeDefined();
-    expect(after.body).toBe(bodyBefore);
+    expect(v.body).toEqual({
+      ...before,
+      rev: before.rev + 1,
+      slots: [
+        { id: after.keySlots[0].id, type: "passphrase", created: expect.any(Number) },
+        ...before.slots.slice(1),
+      ],
+    });
 
     const locked = await openVault(store);
     expect(await errorName(() => locked.unlockWithPassphrase(inputs.passphrase))).toBe("AuthError");
@@ -194,7 +259,7 @@ describe("pack.json", () => {
       pk.pack.chunkIds.tree,
     ]);
     for (const [id, type, offset, length] of locs) {
-      const payload = openEnvelope(bytes.subarray(offset, offset + length), {
+      const payload = openRecord(bytes.subarray(offset, offset + length), {
         expectedType: type as EnvelopeType,
         key: type === EnvelopeType.DataChunk ? keys.data : keys.meta,
         vaultId,

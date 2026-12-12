@@ -13,6 +13,7 @@ import {
   MAX_PAYLOAD,
   MIN_ENVELOPE,
   openEnvelope,
+  paddedLength,
   randomBytes,
   sealEnvelope,
   SecretKey,
@@ -94,8 +95,9 @@ describe("envelope properties", () => {
       fc.property(sealed, (c) => {
         const { env, opts } = seal(c);
         expect(openEnvelope(env, opts).equals(Buffer.from(c.payload))).toBe(true);
-        const block = isChunk(c.type) || c.type === EnvelopeType.KeySlot ? 64 : 1024;
-        expect((env.length - HEADER - 24 - 16) % block).toBe(0);
+        const padded = env.length - HEADER - 24 - 16;
+        expect(padded % (c.type === EnvelopeType.KeySlot ? 64 : 1024)).toBe(0);
+        expect(padded).toBeLessThanOrEqual(paddedLength(c.type, c.payload.length + 2));
       }),
     );
   });

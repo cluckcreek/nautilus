@@ -61,6 +61,10 @@ const extra = fc.dictionary(
         "expires",
         "folder",
         "v",
+        "rev",
+        "requires",
+        "slots",
+        "type",
         "devices",
         "fileRequests",
         "recoveryConfirmed",
@@ -91,18 +95,27 @@ const fileRequest = fc
     extra,
   )
   .map(([r, x]) => ({ ...x, ...r }));
+const slotRecord = fc
+  .tuple(fc.record({ id: fc.string(), type: fc.string(), created: time }), extra)
+  .map(([s, x]) => ({ ...x, ...s }));
 const body: fc.Arbitrary<VaultBody> = fc
   .tuple(
+    fc.record({
+      rev: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+      requires: fc.array(fc.string(), { maxLength: 2 }),
+      slots: fc.array(slotRecord, { maxLength: 3 }),
+    }),
     fc.array(device, { maxLength: 4 }),
     fc.array(fileRequest, { maxLength: 3 }),
     fc.option(fc.string(), { nil: undefined }),
     extra,
   )
   .map(
-    ([devices, fileRequests, recoveryConfirmed, x]) =>
+    ([head, devices, fileRequests, recoveryConfirmed, x]) =>
       ({
         ...x,
         v: 1,
+        ...head,
         devices,
         fileRequests,
         ...(recoveryConfirmed === undefined ? {} : { recoveryConfirmed }),
@@ -228,7 +241,7 @@ describe("vault body properties", () => {
     fc.assert(
       fc.property(body, fc.nat(), cborValue, (b, at, junk) => {
         // Replace one field of one record with an arbitrary value.
-        const recs = [...b.devices, ...b.fileRequests];
+        const recs = [...b.devices, ...b.fileRequests, ...b.slots];
         if (!recs.length) return;
         const rec = recs[at % recs.length]!;
         const k = Object.keys(rec)[at % Object.keys(rec).length]!;
@@ -298,6 +311,34 @@ describe("vault.json properties", () => {
       expect(() => vaultJson(Buffer.from(JSON.stringify(doc)))).not.toThrow();
       expect(vaultBody(cborEncode({ v: h }))).toBe(false);
     }
+  });
+
+  it("rejects a repeated key at any depth, however it is escaped (spec §7)", () => {
+    const text = (v: string) => vectorText("vault.json").replace("{", () => `{"x":${v},`);
+    for (const ok of [
+      '{"a":{"a":1},"b":[{"a":1},{"a":1}]}',
+      '["a","a",{"a":"a"}]',
+      '{"a\\"":1,"a":"\\\\"}',
+      '{"a":"{\\"a\\":1,","b":[]}',
+    ])
+      expect(() => VaultDocument.parse(text(ok))).not.toThrow();
+    for (const bad of [
+      '{"a":1,"a":1}',
+      '{"a":1,"\\u0061":2}',
+      '[[{"b":[],"a":{},"b":0}]]',
+      '{"a":"}","a":1}',
+      '{"a\\"":1,"b":[{"c":1}],"a\\"":2}',
+    ])
+      expect(() => VaultDocument.parse(text(bad))).toThrow(/repeats an object key/);
+    // Any key, with any value.
+    fc.assert(
+      fc.property(fc.string(), fc.jsonValue(), (k, v) => {
+        const key = JSON.stringify(k);
+        const val = JSON.stringify(v);
+        expect(() => VaultDocument.parse(text(`{${key}:${val}}`))).not.toThrow(/repeats/);
+        expect(() => VaultDocument.parse(text(`{${key}:${val},${key}:0}`))).toThrow(/repeats/);
+      }),
+    );
   });
 
   it("arbitrary bytes give typed errors only", () => {

@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import type { AppState } from "../shared/api.js";
-import { call, explain } from "./bridge.js";
-import { MIN_SCORE, strength } from "./strength.js";
+import { BridgeError, call, explain } from "./bridge.js";
+import { MIN_SCORE, strength, suggestPassphrase } from "./strength.js";
 
 type SetState = (s: AppState) => void;
 
@@ -203,6 +203,7 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
   const [pass, setPass] = useState("");
   const [again, setAgain] = useState("");
   const [understood, setUnderstood] = useState(false);
+  const [suggestion, setSuggestion] = useState(() => suggestPassphrase());
   const s = useMemo(() => strength(pass), [pass]);
   const { busy, error, run } = useAction();
   const strongEnough = s.score >= MIN_SCORE;
@@ -225,6 +226,19 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
       lead="Your passphrase encrypts everything before it leaves this computer. Nobody, including AWS and the Nautilus project, can reset it."
     >
       <form onSubmit={submit} className="form">
+        <div className="suggestion">
+          <p>
+            We suggest this one. It was picked at random just now, which is much harder to guess
+            than anything a person makes up. Write it down or save it in a password manager, then
+            type it below.
+          </p>
+          <p className="mono" data-testid="suggested-passphrase">
+            {suggestion}
+          </p>
+          <button type="button" className="link" onClick={() => setSuggestion(suggestPassphrase())}>
+            Suggest another
+          </button>
+        </div>
         <label>
           Passphrase
           <input
@@ -243,7 +257,7 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
           {pass && (
             <span>
               {s.label}
-              {s.hint && !strongEnough ? `: ${s.hint}` : ""}
+              {strongEnough ? "" : `: ${s.hint ?? "Make it longer, or use the suggested one."}`}
             </span>
           )}
         </div>
@@ -365,6 +379,7 @@ export function RecoveryWords({
 export function Unlock({ onState }: { onState: SetState }) {
   const [mode, setMode] = useState<"passphrase" | "words">("passphrase");
   const [value, setValue] = useState("");
+  const [changed, setChanged] = useState(false);
   const { busy, error, run, setError } = useAction();
 
   const submit = (e: FormEvent) => {
@@ -376,7 +391,10 @@ export function Unlock({ onState }: { onState: SetState }) {
             ? await call("unlockWithPassphrase", value)
             : await call("unlockWithRecoveryWords", value),
         ),
-      (err) => explain(err, mode === "passphrase" ? "passphrase" : "words"),
+      (err) => {
+        setChanged(err instanceof BridgeError && err.name === "RollbackError");
+        return explain(err, mode === "passphrase" ? "passphrase" : "words");
+      },
     );
   };
   const switchTo = (m: typeof mode) => {
@@ -417,6 +435,23 @@ export function Unlock({ onState }: { onState: SetState }) {
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Unlocking…" : "Unlock"}
         </button>
+        {changed && error && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void run(
+                async () => {
+                  await call("acceptVaultChange");
+                  setChanged(false);
+                },
+                (e) => explain(e, "other"),
+              )
+            }
+          >
+            I restored this copy myself. Let me unlock it
+          </button>
+        )}
         <button
           type="button"
           className="link"

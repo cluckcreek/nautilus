@@ -6,6 +6,7 @@ import {
   MemoryStore,
   openVault,
   VAULT_JSON_KEY,
+  type GetOptions,
   type ObjectStore,
   type PutOptions,
 } from "../src/index.js";
@@ -31,7 +32,16 @@ describe("createVault", () => {
     const b = await locked.unlockWithRecoveryWords(recoveryWords);
     expect(a.keys.meta.equals(vault.keys.meta)).toBe(true);
     expect(b.keys.data.equals(vault.keys.data)).toBe(true);
-    expect(a.body).toEqual({ v: 1, devices: [], fileRequests: [] });
+    const slots = readJson(store as MemoryStore).keySlots;
+    expect(a.body).toEqual({
+      v: 1,
+      rev: 1,
+      requires: [],
+      slots: slots.map((s: Json) => ({ id: s.id, type: s.type, created: expect.any(Number) })),
+      devices: [],
+      fileRequests: [],
+    });
+    expect(slots.some((s: Json) => "created" in s)).toBe(false);
   });
 
   it("writes exactly one passphrase slot and one recovery slot, and no key material in the clear", async () => {
@@ -168,7 +178,7 @@ describe("changePassphrase", () => {
       VAULT_JSON_KEY,
       (intruder.store as MemoryStore).peek(VAULT_JSON_KEY)!,
     );
-    expect(await errorName(() => vault.changePassphrase("x", { kdf }))).toBe("AuthError");
+    expect(await errorName(() => vault.changePassphrase("x", { kdf }))).toBe("RollbackError");
     expect(readJson(store as MemoryStore).vaultId).toBe(
       readJson(intruder.store as MemoryStore).vaultId,
     );
@@ -239,10 +249,127 @@ describe("recovery key confirmation and replacement (spec §7.2, §7.3)", () => 
     const pending = other.newRecoveryKey();
     await pending.confirm(pending.words);
     // This device still holds the old document; its confirmation of the old words must fail.
-    expect(await errorName(() => vault.confirmRecovery(recoveryWords))).toBe("AuthError");
+    expect(await errorName(() => vault.confirmRecovery(recoveryWords))).toBe("SlotReplacedError");
     const now = await (await openVault(store)).unlockWithPassphrase(PASS);
     expect(now.recoveryConfirmed).toBe(true);
     expect(now.body.recoveryConfirmed).toBe(readJson(store as MemoryStore).keySlots[1].id);
+  });
+});
+
+describe("replacing a slot that another device replaced (spec §7.2)", () => {
+  it("never discards recovery words another device's user confirmed", async () => {
+    const { store, vault: a } = await newVault();
+    const b = await (await openVault(store)).unlockWithPassphrase(PASS);
+    const pendingA = a.newRecoveryKey();
+    const pendingB = b.newRecoveryKey();
+    await pendingB.confirm(pendingB.words);
+    expect(await errorName(() => pendingA.confirm(pendingA.words))).toBe("SlotReplacedError");
+    expect(await errorName(() => pendingA.confirm(pendingA.words))).toBe("SlotReplacedError");
+    (await (await openVault(store)).unlockWithRecoveryWords(pendingB.words)).lock();
+
+    // Having been told, A's user may start over, now knowingly replacing B's key.
+    const again = a.newRecoveryKey();
+    await again.confirm(again.words);
+    const locked = await openVault(store);
+    (await locked.unlockWithRecoveryWords(again.words)).lock();
+    expect(await errorName(() => locked.unlockWithRecoveryWords(pendingB.words))).toBe("AuthError");
+  });
+
+  it("does the same for the passphrase", async () => {
+    const { store, vault: a } = await newVault();
+    const b = await (await openVault(store)).unlockWithPassphrase(PASS);
+    await b.changePassphrase("from b", { kdf });
+    expect(await errorName(() => a.changePassphrase("from a", { kdf }))).toBe("SlotReplacedError");
+    (await (await openVault(store)).unlockWithPassphrase("from b")).lock();
+    await a.changePassphrase("from a", { kdf });
+    (await (await openVault(store)).unlockWithPassphrase("from a")).lock();
+  });
+
+  it("recognises its own write when the first try landed but reported a network error", async () => {
+    const store = new MemoryStore();
+    await newVault(store);
+    let fail = false;
+    const flaky: ObjectStore = {
+      get: (k, o) => store.get(k, o),
+      head: (k) => store.head(k),
+      putIfAbsent: (k, b, o) => store.putIfAbsent(k, b, o),
+      putIfMatch: async (k, b, e, o) => {
+        const r = await store.putIfMatch(k, b, e, o);
+        if (!fail) return r;
+        fail = false;
+        throw new Error("connection reset");
+      },
+      list: (p, o) => store.list(p, o),
+      delete: (k) => store.delete(k),
+    };
+    const v = await (await openVault(flaky)).unlockWithPassphrase(PASS);
+    const pending = v.newRecoveryKey();
+    const words = pending.words;
+    fail = true;
+    expect(await errorName(() => pending.confirm(words))).toBe("Error");
+    await pending.confirm(words);
+    expect(v.recoveryConfirmed).toBe(true);
+    (await (await openVault(store)).unlockWithRecoveryWords(words)).lock();
+
+    fail = true;
+    expect(await errorName(() => v.changePassphrase("one", { kdf }))).toBe("Error");
+    await v.changePassphrase("two", { kdf });
+    (await (await openVault(store)).unlockWithPassphrase("two")).lock();
+  });
+});
+
+describe("rollback detection (spec §7.5)", () => {
+  it("raises rev by one with every write, and nobody's mutation can change what core maintains", async () => {
+    const { vault } = await newVault();
+    const { slots } = vault.body;
+    await vault.updateBody((b) => {
+      b.rev = 99;
+      b.requires = ["x"];
+      b.slots = [];
+    });
+    expect(vault.body).toMatchObject({ rev: 2, requires: [], slots });
+    await vault.changePassphrase("new", { kdf });
+    expect(vault.anchor.rev).toBe(3);
+  });
+
+  it("refuses an older vault.json, which would bring back a replaced passphrase", async () => {
+    const { store, vault } = await newVault();
+    const mem = store as MemoryStore;
+    const old = mem.peek(VAULT_JSON_KEY)!;
+    await vault.changePassphrase("new", { kdf });
+    const { anchor } = vault;
+    (await (await openVault(store, { anchor })).unlockWithPassphrase("new")).lock();
+
+    mem.tamper(VAULT_JSON_KEY, old);
+    const reopen = async (o = {}) => (await openVault(store, o)).unlockWithPassphrase(PASS);
+    expect(await errorName(() => reopen({ anchor }))).toBe("RollbackError");
+    expect(await errorName(() => reopen())).toBe("none"); // a new device can't tell
+    // Nor does an open vault write on top of it.
+    expect(await errorName(() => vault.updateBody(() => {}))).toBe("RollbackError");
+    expect(mem.peek(VAULT_JSON_KEY)!.equals(old)).toBe(true);
+  });
+
+  it("refuses a different document with the same rev, and accepts later ones", async () => {
+    const { store, vault } = await newVault();
+    const mem = store as MemoryStore;
+    const start = mem.peek(VAULT_JSON_KEY)!;
+    const other = await (await openVault(store)).unlockWithPassphrase(PASS);
+    await vault.updateBody(() => {});
+    const { anchor } = vault;
+    // The adversary puts revision 1 back, and a device that only saw that one writes over it.
+    mem.tamper(VAULT_JSON_KEY, start);
+    await other.updateBody(() => {});
+    expect(other.anchor.rev).toBe(anchor.rev);
+    const reopen = async () => (await openVault(store, { anchor })).unlockWithPassphrase(PASS);
+    expect(await errorName(reopen)).toBe("RollbackError");
+    await other.updateBody(() => {});
+    expect(await errorName(reopen)).toBe("none");
+  });
+
+  it("refuses another vault before asking for a passphrase", async () => {
+    const { anchor } = (await newVault()).vault;
+    const { store } = await newVault();
+    expect(await errorName(() => openVault(store, { anchor }))).toBe("RollbackError");
   });
 });
 
@@ -266,7 +393,7 @@ describe("lock", () => {
 function losingResponses(inner: MemoryStore, n: number): ObjectStore & { lost: number } {
   const s = {
     lost: 0,
-    get: (k: string) => inner.get(k),
+    get: (k: string, o?: GetOptions) => inner.get(k, o),
     head: (k: string) => inner.head(k),
     list: (p: string, o?: { startAfter?: string }) => inner.list(p, o),
     delete: (k: string) => inner.delete(k),

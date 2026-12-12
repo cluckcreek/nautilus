@@ -29,6 +29,14 @@ export function storeContract(label: string, makeStore: () => ObjectStore) {
       expect(got.etag).toBe(etag2);
     });
 
+    it("refuses to download an object over maxBytes", async () => {
+      const s = makeStore();
+      const k = prefix() + "big";
+      await s.putIfAbsent(k, randomBytes(1000));
+      expect(await errorName(() => s.get(k, { maxBytes: 999 }))).toBe("FormatError");
+      expect((await s.get(k, { maxBytes: 1000 })).body.length).toBe(1000);
+    });
+
     it("reports missing keys", async () => {
       const s = makeStore();
       const k = prefix() + "missing";

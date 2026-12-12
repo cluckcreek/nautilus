@@ -24,6 +24,12 @@ CloudFormation console page. Packaged builds set Electron fuses (no `ELECTRON_RU
 Secrets are stored with Electron `safeStorage`. On Linux the app refuses to store anything if
 the only backend is `basic_text` (no keyring), and says so.
 
+Passphrases: creating a vault suggests six random words and refuses anything zxcvbn scores below 4.
+
+Rollback: after each unlock and update, main saves the vault ID, revision and body hash in
+`config.json` (spec §7.5). If the bucket later holds an older or different `vault.json`, unlocking
+is refused until the user says they restored it themselves.
+
 Key memory: Electron's V8 memory cage forbids libsodium's guarded allocations, so in the core
 process `SecretKey` uses a locked heap buffer instead (`secureMemory()` reports
 `"locked-heap"`); keys are still zeroed on dispose.

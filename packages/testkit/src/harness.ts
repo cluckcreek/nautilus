@@ -53,6 +53,7 @@ const TYPED = new Set([
   "UnsupportedError",
   "NotFoundError",
   "ConflictError",
+  "SlotReplacedError",
   "VaultExistsError",
   "InjectedFailure",
 ]);

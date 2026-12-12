@@ -28,7 +28,8 @@ function deviceHex(id: Uint8Array): string {
   return hex;
 }
 
-export const keySlotBindingName = (slotId: string) => `keyslot/${slotId}`;
+export const keySlotBindingName = (slotType: string, slotId: string) =>
+  `keyslot/${slotType}/${slotId}`;
 export const chunkBindingName = (id: Uint8Array) => {
   if (id.length !== 32) throw new FormatError("chunk ID must be 32 bytes");
   return `chunk/${toHex(id)}`;

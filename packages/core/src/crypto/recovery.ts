@@ -23,7 +23,8 @@ export function wordsToRecoveryKey(input: string): SecretKey {
   const full = words.map((w, i) => {
     if (wordlist.includes(w)) return w;
     const expanded = w.length === 4 ? byPrefix.get(w) : undefined;
-    if (!expanded) throw new FormatError(`word ${i + 1} ("${w}") is not a recovery word`);
+    // Says which word, not what it was: messages can reach logs, and the rest may be a real key.
+    if (!expanded) throw new FormatError(`word ${i + 1} is not a recovery word`);
     return expanded;
   });
   let entropy: Uint8Array;

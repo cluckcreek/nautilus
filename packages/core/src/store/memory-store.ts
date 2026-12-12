@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { ConflictError, NotFoundError } from "../errors.js";
+import { ConflictError, FormatError, NotFoundError } from "../errors.js";
 import { sha256Base64 } from "./checksum.js";
 import type {
+  GetOptions,
   ListOptions,
   ObjectInfo,
   ObjectStore,
@@ -20,9 +21,11 @@ interface Entry {
 export class MemoryStore implements ObjectStore {
   readonly #objects = new Map<string, Entry>();
 
-  async get(key: string): Promise<StoredObject> {
+  async get(key: string, opts?: GetOptions): Promise<StoredObject> {
     const e = this.#objects.get(key);
     if (!e) throw new NotFoundError(`no such key: ${key}`);
+    if (opts?.maxBytes !== undefined && e.body.length > opts.maxBytes)
+      throw new FormatError(`${key} is larger than ${opts.maxBytes} bytes`);
     return { body: Buffer.from(e.body), etag: e.etag };
   }
 

@@ -14,6 +14,7 @@ import {
   emptyVaultBody,
   encodeVaultBody,
   EnvelopeType,
+  paddedLength,
   recoveryKeyToWords,
   SecretKey,
   toB64u,
@@ -43,10 +44,10 @@ const seeds: Record<TargetName, Record<string, Uint8Array>> = {
   encoding: {},
 };
 
-/** Writer framing (spec §6.1): flags, body, 0x80, zeros to the block size. */
-function frame(body: Uint8Array, flags: number, block: number): Buffer {
+/** Writer framing (spec §6.1): flags, body, 0x80, zeros to the padded length. */
+function frame(type: EnvelopeType, body: Uint8Array, flags: number): Buffer {
   const unpadded = 1 + body.length;
-  const out = Buffer.alloc(unpadded + (block - (unpadded % block)));
+  const out = Buffer.alloc(paddedLength(type, unpadded + 1));
   out[0] = flags;
   out.set(body, 1);
   out[unpadded] = 0x80;
@@ -63,10 +64,8 @@ for (const type of FUZZ_TYPES) {
       : Buffer.from(
           "nautilus fuzz seed ".repeat(8).slice(0, type === EnvelopeType.Lock ? 64 : 152),
         );
-  const small = [EnvelopeType.KeySlot, EnvelopeType.DataChunk, EnvelopeType.TreePage];
-  const block = (small as number[]).includes(type) ? 64 : 1024;
-  const variants: [string, Buffer][] = [["plain", frame(payload, 0, block)]];
-  if (type !== EnvelopeType.KeySlot) variants.push(["zstd", frame(compress(payload), 1, block)]);
+  const variants: [string, Buffer][] = [["plain", frame(type, payload, 0)]];
+  if (type !== EnvelopeType.KeySlot) variants.push(["zstd", frame(type, compress(payload), 1)]);
   const id = chunkId(FUZZ_CHUNK_ID_KEY, type, payload);
   for (const [label, plaintext] of variants) {
     const env = sealPlaintext(type, fuzzName(type, payload), plaintext);
@@ -80,14 +79,16 @@ const vectorBody = Buffer.from(vector("vault-inputs.json").body.payload, "hex");
 const bodies: Record<string, VaultBody> = {
   empty: emptyVaultBody(),
   "one-device": {
-    v: 1,
+    ...emptyVaultBody([{ id: "AQEBAQEBAQE", type: "recovery", created: 1700000000 }]),
     devices: [
       { id: Buffer.alloc(16, 1), name: "laptop", pub: Buffer.alloc(32, 2), added: 1700000000 },
     ],
     fileRequests: [],
   },
   "revoked-and-request": {
-    v: 1,
+    ...emptyVaultBody(),
+    rev: 7,
+    requires: ["future-feature"],
     devices: [
       {
         id: Buffer.alloc(16, 3),

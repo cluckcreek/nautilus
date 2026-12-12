@@ -1,0 +1,551 @@
+"""Checks docs/format/test-vectors with none of the libraries the Nautilus code uses.
+
+generate.ts, verify.ts and @nautilus/core share sodium-native, cborg, @scure/bip39 and Node's
+HKDF, so a bug in one of those, or a misreading of its parameters, would go unnoticed by all
+three. This reader is written from docs/format/v1.md alone, using:
+
+  BLAKE2b, SHA-256, HMAC (for HKDF)   Python's hashlib and hmac
+  ChaCha20-Poly1305, Argon2id         OpenSSL, through pyca/cryptography
+  HChaCha20, CBOR, padding            written out below
+  BIP-39 word list                    Trezor's mnemonic package
+  zstd                                python-zstandard (libzstd again: the one shared dependency)
+
+Run with `pnpm vectors:crosscheck`.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+import struct
+import sys
+import unicodedata
+from pathlib import Path
+
+import zstandard
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from mnemonic import Mnemonic
+
+VECTORS = Path(__file__).resolve().parents[3] / "docs/format/test-vectors"
+MIB = 1 << 20
+WORDS = Mnemonic("english").wordlist
+
+
+class FormatError(Exception):
+    pass
+
+
+class AuthError(Exception):
+    pass
+
+
+class UnsupportedError(Exception):
+    pass
+
+
+def need(ok, what):
+    if not ok:
+        raise FormatError(what)
+
+
+def is_int(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+# ---------- primitives (spec §4, §5) ----------
+
+
+def blake2b(message, key=b""):
+    return hashlib.blake2b(message, digest_size=32, key=key).digest()
+
+
+def hkdf(ikm, info):
+    prk = hmac.new(bytes(32), ikm, hashlib.sha256).digest()
+    return hmac.new(prk, info.encode("ascii") + b"\x01", hashlib.sha256).digest()
+
+
+def hchacha20(key, nonce16):
+    s = list(struct.unpack("<16I", b"expand 32-byte k" + key + nonce16))
+
+    def quarter(a, b, c, d):
+        for x, y, z, rot in ((a, b, d, 16), (c, d, b, 12), (a, b, d, 8), (c, d, b, 7)):
+            s[x] = (s[x] + s[y]) & 0xFFFFFFFF
+            v = s[z] ^ s[x]
+            s[z] = ((v << rot) | (v >> (32 - rot))) & 0xFFFFFFFF
+
+    for _ in range(10):
+        for q in ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15)):
+            quarter(*q)
+        for q in ((0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14)):
+            quarter(*q)
+    return struct.pack("<8I", *s[0:4], *s[12:16])
+
+
+def xchacha_open(key, nonce, ciphertext, aad):
+    subkey = hchacha20(key, nonce[:16])
+    try:
+        return ChaCha20Poly1305(subkey).decrypt(bytes(4) + nonce[16:], ciphertext, aad)
+    except InvalidTag:
+        raise AuthError("authentication failed") from None
+
+
+def check_kdf(opslimit, memlimit):
+    need(is_int(opslimit) and is_int(memlimit), "kdf types")
+    need(2 <= opslimit <= 10 and 64 * MIB <= memlimit <= 1024 * MIB, "kdf bounds")
+    need(memlimit % 1024 == 0, "memlimit not a multiple of 1024")
+
+
+def argon2id(passphrase, salt, opslimit, memlimit):
+    check_kdf(opslimit, memlimit)
+    kdf = Argon2id(
+        salt=salt, length=32, iterations=opslimit, lanes=1, memory_cost=memlimit // 1024
+    )
+    return kdf.derive(unicodedata.normalize("NFKC", passphrase).encode())
+
+
+def words_to_key(text):
+    words = unicodedata.normalize("NFKD", text).lower().split()
+    need(len(words) == 24, "word count")
+    bits = 0
+    for w in words:
+        hits = [i for i, x in enumerate(WORDS) if x == w or (len(w) == 4 and x[:4] == w)]
+        exact = [i for i in hits if WORDS[i] == w]
+        need(hits, "unknown word")
+        bits = bits << 11 | (exact or hits)[0]
+    key = (bits >> 8).to_bytes(32, "big")
+    need(hashlib.sha256(key).digest()[0] == bits & 0xFF, "checksum")
+    return key
+
+
+def subkeys(vk):
+    names = {
+        "data": "data",
+        "chunkId": "chunk-id",
+        "chunker": "chunker",
+        "meta": "meta",
+        "localDb": "local-db",
+    }
+    return {k: hkdf(vk, f"nautilus/v1/{v}") for k, v in names.items()}
+
+
+def chunk_id(key, type_, payload):
+    return blake2b(bytes([type_]) + payload, key)
+
+
+# ---------- encodings (spec §3) ----------
+
+
+def b64u(text):
+    need(isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9_-]*", text), "b64u alphabet")
+    need(len(text) % 4 != 1, "b64u length")
+    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    need(base64.urlsafe_b64encode(raw).rstrip(b"=").decode() == text, "b64u not canonical")
+    return raw
+
+
+def cbor(data):
+    """Strict deterministic CBOR. Text is str, bytes are bytes."""
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        need(pos + n <= len(data), "CBOR truncated")
+        pos += n
+        return data[pos - n : pos]
+
+    def argument(info):
+        if info < 24:
+            return info
+        need(info <= 27, "CBOR indefinite or reserved length")
+        size = 1 << (info - 24)
+        n = int.from_bytes(take(size), "big")
+        need(n >= (24 if size == 1 else 1 << (4 * size)), "CBOR not shortest form")
+        return n
+
+    def item():
+        first = take(1)[0]
+        major, info = first >> 5, first & 31
+        if major == 7:
+            need(first in (0xF4, 0xF5, 0xF6), "CBOR float or simple value")
+            return {0xF4: False, 0xF5: True, 0xF6: None}[first]
+        need(major != 6, "CBOR tag")
+        n = argument(info)
+        if major <= 1:
+            value = n if major == 0 else -1 - n
+            need(abs(value) <= 2**53 - 1, "CBOR integer range")
+            return value
+        if major == 2:
+            return take(n)
+        if major == 3:
+            try:
+                return take(n).decode("utf-8")
+            except UnicodeDecodeError:
+                raise FormatError("CBOR text is not UTF-8") from None
+        if major == 4:
+            return [item() for _ in range(n)]
+        out, previous = {}, b""
+        for _ in range(n):
+            start = pos
+            key = item()
+            encoded = data[start:pos]
+            need(isinstance(key, str) and len(key.encode()) < 24, "CBOR map key")
+            need(key != "__proto__", "CBOR reserved key")
+            need(encoded > previous, "CBOR keys out of order or repeated")
+            previous = encoded
+            out[key] = item()
+        return out
+
+    value = item()
+    need(pos == len(data), "CBOR trailing bytes")
+    return value
+
+
+def cbor_body(data):
+    value = cbor(data)
+    need(isinstance(value, dict), "body is not a map")
+    if not is_int(value.get("v")) or value["v"] != 1:
+        raise UnsupportedError("body version")
+    return value
+
+
+# ---------- envelopes (spec §6) ----------
+
+MAX_PAYLOAD = {
+    0x01: 32,
+    0x02: MIB,
+    0x10: 8 * MIB,
+    0x11: 4 * MIB,
+    0x20: 16 * MIB,
+    0x30: 64 * MIB,
+    0x40: MIB,
+    0x50: 16 * MIB,
+    0x60: 16 * MIB,
+    0x70: MIB,
+    0x80: 4096,
+}
+
+
+def padded_length(type_, n):
+    g = 64
+    if type_ != 0x01:
+        e = n.bit_length() - 1
+        s = e.bit_length()
+        g = max(1024, 1 << max(0, e - s))
+    return -(-n // g) * g
+
+
+def unzstd(body, limit):
+    need(body[:4] == bytes.fromhex("28b52ffd") and len(body) > 5, "not a zstd frame")
+    need(body[4] & 3 == 0, "zstd dictionary ID")
+    try:
+        params = zstandard.get_frame_parameters(body)
+        need(params.window_size <= max(1024, limit), "zstd window")
+        d = zstandard.ZstdDecompressor(max_window_size=max(1024, limit)).decompressobj()
+        out = d.decompress(body)
+    except zstandard.ZstdError as e:
+        raise FormatError(f"zstd: {e}") from None
+    need(d.eof and d.unused_data == b"", "zstd frame truncated or followed by more")
+    need(len(out) <= limit, "zstd output too long")
+    return out
+
+
+def open_envelope(env, expected, key, vault_id, name, chunk_id_key=None):
+    need(len(env) >= 43, "envelope too short")
+    if env[0] != 1:
+        raise UnsupportedError("envelope version")
+    if env[1] not in MAX_PAYLOAD:
+        raise UnsupportedError("envelope type")
+    need(env[1] == expected, "wrong type for this place")
+    raw_name = name.encode()
+    aad = b"nautilus" + env[:2] + vault_id + struct.pack(">H", len(raw_name)) + raw_name
+    plain = xchacha_open(key, env[2:26], env[26:], aad)
+    framed = plain.rstrip(b"\x00")
+    need(framed[-1:] == b"\x80", "padding marker")
+    framed = framed[:-1]
+    need(len(plain) - len(framed) <= max(4096, len(plain) / 16), "padding too long")
+    need(framed, "no flags byte")
+    need(framed[0] in (0, 1), "reserved flags")
+    payload = framed[1:]
+    if framed[0]:
+        payload = unzstd(payload, MAX_PAYLOAD[expected])
+    need(len(payload) <= MAX_PAYLOAD[expected], "payload too long")
+    if expected in (0x10, 0x11) and f"chunk/{chunk_id(chunk_id_key, expected, payload).hex()}" != name:
+        raise AuthError("chunk ID mismatch")
+    return payload
+
+
+# ---------- vault.json (spec §7) ----------
+
+
+def parse_json(data):
+    need(len(data) <= 2 * MIB, "vault.json too large")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise FormatError("not UTF-8") from None
+    need(not text.startswith("﻿"), "byte order mark")
+
+    def unique(pairs):
+        need(len({k for k, _ in pairs}) == len(pairs), "repeated key")
+        return dict(pairs)
+
+    def constant(_):
+        raise FormatError("not JSON")
+
+    try:
+        doc = json.loads(text, object_pairs_hook=unique, parse_constant=constant)
+    except ValueError:
+        raise FormatError("not JSON") from None
+
+    def depth(x):
+        children = x.values() if isinstance(x, dict) else x if isinstance(x, list) else None
+        return 0 if children is None else 1 + max(map(depth, children), default=0)
+
+    need(depth(doc) <= 32, "nested too deeply")
+    return doc
+
+
+def parse_vault(data):
+    doc = parse_json(data)
+    need(isinstance(doc, dict), "not an object")
+    if doc.get("format") != "nautilus-vault" or doc.get("version") != 1:
+        raise UnsupportedError("format or version")
+    requires = doc.get("requires")
+    need(isinstance(requires, list) and all(isinstance(r, str) for r in requires), "requires")
+    if requires:
+        raise UnsupportedError("required feature")
+    need(len(b64u(doc.get("vaultId"))) == 16, "vaultId")
+    b64u(doc.get("body"))
+    slots = doc.get("keySlots")
+    need(isinstance(slots, list) and slots, "keySlots")
+    for s in slots:
+        need(isinstance(s, dict), "slot")
+        need(all(isinstance(s.get(k), str) for k in ("id", "type", "wrappedKey")), "slot fields")
+        need(len(b64u(s["id"])) == 8, "slot id")
+    need(len({s["id"] for s in slots}) == len(slots), "repeated slot id")
+    for t in ("passphrase", "recovery"):
+        need(sum(s["type"] == t for s in slots) <= 8, "too many slots")
+    return doc
+
+
+def unlock(doc, how, secret):
+    errors = []
+    for slot in doc["keySlots"]:
+        if slot["type"] != how:
+            continue
+        try:
+            if how == "recovery":
+                kek = hkdf(words_to_key(secret), "nautilus/v1/recovery-kek")
+            else:
+                kdf = slot.get("kdf")
+                need(isinstance(kdf, dict), "kdf")
+                if kdf.get("alg") != "argon2id13":
+                    raise UnsupportedError("kdf alg")
+                salt = b64u(kdf.get("salt"))
+                need(len(salt) == 16, "salt")
+                kek = argon2id(secret, salt, kdf.get("opslimit"), kdf.get("memlimit"))
+            name = f"keyslot/{how}/{slot['id']}"
+            vk = open_envelope(b64u(slot["wrappedKey"]), 0x01, kek, b64u(doc["vaultId"]), name)
+            need(len(vk) == 32, "VK length")
+            return vk
+        except (FormatError, AuthError, UnsupportedError) as e:
+            errors.append(e)
+    raise next((e for e in errors if isinstance(e, AuthError)), None) or (
+        errors[0] if errors else AuthError("no slot to try")
+    )
+
+
+def open_vault_body(doc, vk):
+    payload = open_envelope(
+        b64u(doc["body"]), 0x02, subkeys(vk)["meta"], b64u(doc["vaultId"]), "vault.json"
+    )
+    body = cbor_body(payload)
+    need(is_int(body.get("rev")) and body["rev"] >= 1, "rev")
+    need(isinstance(body.get("requires"), list), "body requires")
+    need(isinstance(body.get("slots"), list), "body slots")
+    if body["requires"]:
+        raise UnsupportedError("required feature")
+    if body["requires"] != doc["requires"]:
+        raise AuthError("requires lists differ")
+    if [(s["id"], s["type"]) for s in body["slots"]] != [
+        (s["id"], s["type"]) for s in doc["keySlots"]
+    ]:
+        raise AuthError("slot lists differ")
+    return payload
+
+
+# ---------- packs and trees (spec §8, §9) ----------
+
+
+def read_pack(pack, name, keys, vault_id):
+    need(len(pack) >= 4, "pack too short")
+    start = len(pack) - 4 - int.from_bytes(pack[-4:], "big")
+    need(start >= 0, "trailerLen")
+    trailer = cbor_body(open_envelope(pack[start:-4], 0x20, keys["meta"], vault_id, name))
+    chunks, end = {}, 0
+    for loc in trailer["chunks"]:
+        need(isinstance(loc, list) and len(loc) == 4, "chunk-loc")
+        id_, type_, offset, length = loc
+        need(offset >= end and offset + length <= start, "record position")
+        end = offset + length
+        env = bytes([1, type_]) + pack[offset:end]
+        if type_ not in MAX_PAYLOAD:
+            raise UnsupportedError("record type")
+        need(type_ in (0x10, 0x11), "record is not a chunk")
+        key = keys["data" if type_ == 0x10 else "meta"]
+        chunks[id_] = open_envelope(env, type_, key, vault_id, f"chunk/{id_.hex()}", keys["chunkId"])
+    return chunks
+
+
+def read_tree(page_ids, load, above=frozenset()):
+    need(isinstance(page_ids, list) and page_ids, "folder without pages")
+    need(not above & set(page_ids), "tree contains itself")
+    out, previous = [], b""
+    for page_id in page_ids:
+        for e in cbor_body(load(page_id))["entries"]:
+            name = e["name"].encode() if isinstance(e["name"], str) else e["name"]
+            need(name not in (b"", b".", b"..") and not set(name) & {0, 0x2F}, "entry name")
+            need(name > previous, "entries out of order")
+            previous = name
+            out.append(e)
+            if e["kind"] == "file":
+                need(is_int(e.get("size")) and isinstance(e.get("chunks"), list), "file")
+            elif e["kind"] == "dir":
+                out += read_tree(e.get("tree"), load, above | set(page_ids))
+            else:
+                need(e["kind"] == "symlink", "entry kind")
+                need(isinstance(e.get("target"), (str, bytes)), "symlink")
+    return out
+
+
+# ---------- the checks ----------
+
+passed, failed = 0, []
+
+
+def check(label, fn, error=None):
+    """Runs fn: it must return a true value, or raise the named error class."""
+    global passed
+    try:
+        got = None if fn() else "wrong result"
+        if error:
+            got = f"expected {error}, got success"
+    except (FormatError, AuthError, UnsupportedError) as e:
+        got = None if type(e).__name__ == error else f"{type(e).__name__}: {e}"
+    except Exception as e:  # anything untyped is a failure of this reader or of the vector
+        got = f"{type(e).__name__}: {e}"
+    if got:
+        failed.append(f"{label}: {got}")
+    else:
+        passed += 1
+
+
+def load(name):
+    return json.loads((VECTORS / name).read_text("utf-8"))
+
+
+h = bytes.fromhex
+
+
+def main():
+    p = load("primitives.json")
+    keys = subkeys(h(p["subkeys"]["vk"]))
+    for name, key in keys.items():
+        check(f"subkey {name}", lambda: key.hex() == p["subkeys"][name])
+    rec = p["recovery"]
+    check("recovery KEK", lambda: hkdf(h(rec["entropy"]), "nautilus/v1/recovery-kek").hex() == rec["recoveryKek"])
+    for c in rec["acceptedInputs"]:
+        check("recovery words", lambda: words_to_key(c["input"]).hex() == c["entropy"])
+    for c in rec["rejectedInputs"]:
+        check(f"recovery words, {c['reason']}", lambda: words_to_key(c["input"]), "FormatError")
+    for c in p["argon2id"]:
+        check(f"argon2id {c['label']}", lambda: argon2id(h(c["passphraseUtf8"]).decode(), h(c["salt"]), c["opslimit"], c["memlimit"]).hex() == c["kek"])
+    for c in p["argon2idBounds"]:
+        check("argon2id bounds", lambda: check_kdf(c["opslimit"], c["memlimit"]) is None, None if c["ok"] else "FormatError")
+    for c in p["chunkIds"]:
+        check("chunk ID", lambda: chunk_id(h(c["key"]), c["type"], h(c["payload"])).hex() == c["id"])
+    for c in p["paddedLengths"]:
+        check(f"padded length {c['unpadded']}", lambda: padded_length(c["type"], c["unpadded"]) == c["padded"])
+    gear = p["gearTable"]
+    check("gear table", lambda: [blake2b(b"gear" + bytes([i]), h(gear["key"]))[:8].hex() for i in range(256)] == gear["entries"])
+
+    c_ = load("cbor.json")
+    for c in c_["accepted"]:
+        check(f"cbor {c['label']}", lambda: cbor(h(c["hex"])) or True)
+    for c in c_["rejected"]:
+        check(f"cbor {c['label']}", lambda: cbor(h(c["hex"])), c["error"])
+    for c in c_["bodies"]:
+        check(f"cbor body {c['label']}", lambda: cbor_body(h(c["hex"])), c["error"])
+
+    e = load("envelope.json")
+    vid = h(e["vaultId"])
+    for c in e["positive"]:
+        check(f"envelope {c['label']}", lambda: open_envelope(h(c["envelope"]), c["type"], keys[c["key"]], vid, c["name"], keys["chunkId"]).hex() == c["payload"])
+    for c in e["negative"]:
+        check(f"envelope {c['label']}", lambda: open_envelope(h(c["envelope"]), c["expectedType"], keys[c["key"]], vid, c["name"], keys["chunkId"]), c["error"])
+
+    vi = load("vault-inputs.json")
+    secrets = {"passphrase": vi["passphrase"], "recovery": vi["recoveryWords"]}
+    doc = parse_vault((VECTORS / "vault.json").read_bytes())
+    for how, secret in secrets.items():
+        check(f"vault {how}", lambda: unlock(doc, how, secret).hex() == vi["vk"])
+    check("vault wrong passphrase", lambda: unlock(doc, "passphrase", vi["wrongPassphrase"]), "AuthError")
+    check("vault body", lambda: open_vault_body(doc, h(vi["vk"])).hex() == vi["body"]["payload"])
+    for c in load("vault-variants.json")["cases"]:
+        data = h(c["hex"]) if "hex" in c else c["text"].encode("utf-8")
+        data = data.ljust(c.get("padToBytes", 0), b" ")
+
+        def variant():
+            d = parse_vault(data)
+            vk = unlock(d, c["unlock"], secrets[c["unlock"]])
+            open_vault_body(d, vk)
+            return vk.hex() == vi["vk"]
+
+        check(f"vault variant, {c['label']}", variant, c["error"])
+
+    t = load("trees.json")
+
+    def tree(c):
+        return read_tree([h(x) for x in c["root"]], lambda i: h(c["pages"][i.hex()]))
+
+    for c in t["accepted"]:
+        check(f"tree {c['label']}", lambda: len(tree(c)) == c["entries"])
+    for c in t["rejected"]:
+        check(f"tree {c['label']}", lambda: tree(c), c["error"])
+
+    pk = load("pack.json")
+    vid, name = h(pk["vaultId"]), pk["pack"]["key"]
+    chunks = read_pack(h(pk["pack"]["bytes"]), name, keys, vid)
+    check("pack records", lambda: [c.hex() for c in chunks] == list(pk["pack"]["chunkIds"].values()))
+    for c in pk["malformed"]:
+        check(f"pack {c['label']}", lambda: read_pack(h(c["bytes"]), name, keys, vid), c["error"])
+    for kind, type_ in (("index", 0x30), ("snapshot", 0x40)):
+        c = pk[kind]
+        check(kind, lambda: open_envelope(h(c["envelope"]), type_, keys["meta"], vid, c["key"]).hex() == c["payload"])
+    root = cbor(h(pk["snapshot"]["payload"]))["roots"][0]
+
+    def restore():
+        got = []
+        for e in read_tree(root["tree"], chunks.__getitem__):
+            r = {k: e[k] for k in ("kind", "mode", "mtime")}
+            r["path"] = f"{root['path']}/{e['name']}"
+            if e["kind"] == "file":
+                r["content"] = b"".join(chunks[i] for i in e["chunks"]).hex()
+            else:
+                r["target"] = e["target"]
+            got.append(r)
+        return got == pk["expectedRestore"]
+
+    check("restore", restore)
+
+    for f in failed:
+        print(f"FAIL {f}")
+    print(f"{passed}/{passed + len(failed)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

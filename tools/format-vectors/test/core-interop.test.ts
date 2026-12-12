@@ -12,11 +12,19 @@ import {
   MemoryStore,
   randomObjectName,
   sealEnvelope,
+  sealRecord,
   snapshotKey,
   VAULT_JSON_KEY,
   cborEncode,
 } from "@nautilus/core";
-import { deriveSubkeys, openEnvelope, parseVaultJson, unlock } from "../src/verify.js";
+import {
+  deriveSubkeys,
+  openEnvelope,
+  openRecord,
+  openVaultBody,
+  parseVaultJson,
+  unlock,
+} from "../src/verify.js";
 
 describe("verifier reads core's output", () => {
   it("unlocks a core-created vault with the passphrase and the recovery words", async () => {
@@ -27,21 +35,13 @@ describe("verifier reads core's output", () => {
       kdf: ARGON2_TEST_PARAMS,
     });
     await vault.changePassphrase("second pass phrase", { kdf: ARGON2_TEST_PARAMS });
-    const v = parseVaultJson(store.peek(VAULT_JSON_KEY)!.toString("utf8"));
+    const v = parseVaultJson(store.peek(VAULT_JSON_KEY)!);
 
     const vk1 = unlock(v, { passphrase: "second pass phrase" });
     const vk2 = unlock(v, { words: recoveryWords });
     expect(vk1.equals(vk2)).toBe(true);
     expect(deriveSubkeys(vk1).meta.equals(vault.keys.meta.bytes)).toBe(true);
-    expect(
-      openEnvelope({
-        envelope: v.body,
-        expectedType: 0x02,
-        key: deriveSubkeys(vk1).meta,
-        vaultId: v.vaultId,
-        name: "vault.json",
-      }).length,
-    ).toBeGreaterThan(0);
+    expect(openVaultBody(v, vk1).body.rev).toBe(2);
   });
 
   it("opens core-sealed snapshots and chunks, compressed or not", async () => {
@@ -78,16 +78,14 @@ describe("verifier reads core's output", () => {
     for (const payload of [Buffer.from("tiny"), Buffer.from("compress me ".repeat(5000))]) {
       const id = chunkId(vault.keys.chunkId, EnvelopeType.DataChunk, payload);
       const cname = chunkBindingName(id);
-      const c = sealEnvelope({
+      const c = sealRecord({
         type: EnvelopeType.DataChunk,
         key: vault.keys.data,
         vaultId: vault.vaultId,
         name: cname,
         payload,
       });
-      const out = openEnvelope({
-        envelope: c,
-        expectedType: 0x10,
+      const out = openRecord(c, 0x10, {
         key: keys.data,
         vaultId: vault.vaultId,
         name: cname,

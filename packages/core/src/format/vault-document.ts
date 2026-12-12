@@ -8,6 +8,8 @@ export const SUPPORTED_FEATURES: readonly string[] = [];
 /** Reader limits (spec §7): bounded so rewriting the document can't overflow the stack. */
 export const MAX_VAULT_JSON = 2 * 1024 * 1024;
 export const MAX_VAULT_JSON_DEPTH = 32;
+/** Most passphrase or recovery slots a document may hold (spec §7.2): each costs a KDF run. */
+export const MAX_SLOTS_PER_TYPE = 8;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Rejects nesting deeper than MAX_VAULT_JSON_DEPTH. Iterative, so depth itself can't hurt it. */
@@ -22,6 +24,47 @@ function checkDepth(root: unknown): void {
   }
 }
 
+/**
+ * Rejects an object with a repeated key (spec §7). JSON.parse keeps the last value and other
+ * parsers the first, so two readers could see different documents. `text` must already have
+ * parsed as JSON, so this only has to follow strings and brackets.
+ */
+function checkDuplicateKeys(text: string): void {
+  const stack: (Set<string> | null)[] = []; // the keys of each open object; null for an array
+  let atKey = false;
+  for (let i = 0; i < text.length; i++) {
+    switch (text[i]) {
+      case '"': {
+        const start = i++;
+        while (text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+        if (!atKey) break;
+        atKey = false;
+        const key = JSON.parse(text.slice(start, i + 1)) as string; // "\u0061" is "a"
+        const keys = stack[stack.length - 1]!;
+        if (keys.has(key)) throw new FormatError("vault.json repeats an object key");
+        keys.add(key);
+        break;
+      }
+      case "{":
+        stack.push(new Set());
+        atKey = true;
+        break;
+      case "[":
+        stack.push(null);
+        atKey = false;
+        break;
+      case "}":
+      case "]":
+        stack.pop();
+        atKey = false;
+        break;
+      case ",":
+        atKey = stack[stack.length - 1] !== null;
+        break;
+    }
+  }
+}
+
 type Json = Record<string, unknown>;
 const isObject = (x: unknown): x is Json =>
   typeof x === "object" && x !== null && !Array.isArray(x);
@@ -30,7 +73,6 @@ const isObject = (x: unknown): x is Json =>
 export interface KeySlotJson extends Json {
   id: string;
   type: string;
-  created?: string;
   wrappedKey: string;
 }
 
@@ -73,6 +115,7 @@ export class VaultDocument {
       throw new FormatError("vault.json is not valid JSON", { cause: e });
     }
     checkDepth(json);
+    checkDuplicateKeys(str);
     if (!isObject(json)) throw new FormatError("vault.json must be a JSON object");
     if (json.format !== "nautilus-vault")
       throw new UnsupportedError("not a Nautilus vault (format field)");
@@ -111,6 +154,10 @@ export class VaultDocument {
       if (ids.has(s.id)) throw new FormatError(`duplicate key slot id ${s.id}`);
       ids.add(s.id);
     }
+    for (const type of ["passphrase", "recovery"]) {
+      if (slots.filter((s) => s.type === type).length > MAX_SLOTS_PER_TYPE)
+        throw new FormatError(`more than ${MAX_SLOTS_PER_TYPE} ${type} slots`);
+    }
     return new VaultDocument(json);
   }
 
@@ -132,6 +179,10 @@ export class VaultDocument {
         body: init.body,
       }),
     );
+  }
+
+  get requires(): readonly string[] {
+    return this.json.requires as string[];
   }
 
   get keySlots(): readonly KeySlotJson[] {

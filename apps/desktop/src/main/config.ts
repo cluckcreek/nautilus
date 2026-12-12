@@ -11,7 +11,18 @@ const ConfigSchema = z.object({
   deviceId: z.string().regex(/^[0-9a-f]{32}$/),
   deviceName: z.string().min(1).max(64),
   storage: z
-    .object({ bucket: z.string().regex(BUCKET), region: z.string().regex(REGION) })
+    .object({
+      bucket: z.string().regex(BUCKET),
+      region: z.string().regex(REGION),
+      /** The newest vault.json this device has seen in the bucket (spec §7.5). */
+      seen: z
+        .object({
+          vaultId: z.string().regex(/^[0-9a-f]{32}$/),
+          rev: z.number().int().positive(),
+          bodyHash: z.string().regex(/^[0-9a-f]{64}$/),
+        })
+        .optional(),
+    })
     .optional(),
 });
 export type Config = z.infer<typeof ConfigSchema>;

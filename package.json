@@ -19,7 +19,8 @@
     "crash": "pnpm --filter @nautilus/testkit crash",
     "cfn:lint": "sh infra/cloudformation/lint.sh",
     "vectors": "pnpm --filter @nautilus/format-vectors generate",
-    "vectors:verify": "pnpm --filter @nautilus/format-vectors verify"
+    "vectors:verify": "pnpm --filter @nautilus/format-vectors verify",
+    "vectors:crosscheck": "sh tools/format-vectors/crosscheck/crosscheck.sh"
   },
   "devDependencies": {
     "@eslint/js": "^9",

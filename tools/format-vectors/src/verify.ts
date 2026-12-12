@@ -11,10 +11,10 @@ import { createHash, hkdfSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 import sodium from "sodium-native";
 import { wordlist } from "@scure/bip39/wordlists/english";
 import { decode as cborDecodeRaw, encode as cborEncode, rfc8949EncodeOptions } from "cborg";
-import { DecompressStream } from "zstd-napi";
 
 export const VECTOR_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -63,9 +63,14 @@ export function cborDecode(bytes: Uint8Array): unknown {
     throw new FormatError(`CBOR: ${(e as Error).message}`);
   }
   const walk = (x: unknown): void => {
-    if (typeof x === "number" && !Number.isInteger(x)) throw new FormatError("CBOR float");
+    // cborg returns integers beyond 2^53 - 1 as bigint.
+    if (typeof x === "bigint" || (typeof x === "number" && !Number.isSafeInteger(x)))
+      throw new FormatError("CBOR float, or integer out of range");
     if (Array.isArray(x)) x.forEach(walk);
     else if (x && typeof x === "object" && !(x instanceof Uint8Array)) {
+      // A "__proto__" key replaces the prototype of the object cborg builds.
+      if (Object.getPrototypeOf(x) !== Object.prototype)
+        throw new FormatError("CBOR __proto__ key");
       for (const [k, val] of Object.entries(x)) {
         if (Buffer.byteLength(k) >= 24) throw new FormatError("CBOR map key too long");
         walk(val);
@@ -88,6 +93,7 @@ export function deriveSubkeys(vk: Uint8Array) {
   return {
     data: hkdf(vk, "nautilus/v1/data"),
     chunkId: hkdf(vk, "nautilus/v1/chunk-id"),
+    chunker: hkdf(vk, "nautilus/v1/chunker"),
     meta: hkdf(vk, "nautilus/v1/meta"),
     localDb: hkdf(vk, "nautilus/v1/local-db"),
   };
@@ -96,7 +102,8 @@ type Keys = ReturnType<typeof deriveSubkeys>;
 
 export const recoveryKek = (r: Uint8Array) => hkdf(r, "nautilus/v1/recovery-kek");
 
-export function passphraseKek(pass: string, kdf: unknown): Buffer {
+/** Checks a passphrase slot's kdf (spec §5.3, §7.2) without running it. */
+function checkKdf(kdf: unknown) {
   if (!kdf || typeof kdf !== "object") throw new FormatError("kdf missing");
   const { alg, opslimit, memlimit, salt } = kdf as Record<string, unknown>;
   if (alg !== "argon2id13") throw new UnsupportedError(`kdf alg ${String(alg)}`);
@@ -105,11 +112,16 @@ export function passphraseKek(pass: string, kdf: unknown): Buffer {
   }
   const ops = opslimit as number;
   const mem = memlimit as number;
-  if (ops < 2 || ops > 16 || mem < 64 * 2 ** 20 || mem > 4 * 2 ** 30 || mem % 1024 !== 0) {
+  if (ops < 2 || ops > 10 || mem < 64 * 2 ** 20 || mem > 2 ** 30 || mem % 1024 !== 0) {
     throw new FormatError("kdf parameters out of bounds");
   }
   const saltBytes = fromB64u(salt);
   if (saltBytes.length !== 16) throw new FormatError("salt length");
+  return { saltBytes, ops, mem };
+}
+
+export function passphraseKek(pass: string, kdf: unknown): Buffer {
+  const { saltBytes, ops, mem } = checkKdf(kdf);
   const out = Buffer.alloc(32);
   sodium.crypto_pwhash(
     out,
@@ -133,7 +145,7 @@ export function wordsToRecoveryKey(input: string): Buffer {
       const matches = wordlist.filter((x) => x.startsWith(w));
       if (matches.length === 1) idx = wordlist.indexOf(matches[0]!);
     }
-    if (idx < 0) throw new FormatError(`unknown word "${w}"`);
+    if (idx < 0) throw new FormatError("unknown word");
     bits += idx.toString(2).padStart(11, "0");
   }
   const entropy = Buffer.alloc(32);
@@ -148,6 +160,13 @@ export function chunkId(key: Uint8Array, type: number, payload: Uint8Array): Buf
   const out = Buffer.alloc(32);
   sodium.crypto_generichash(out, Buffer.concat([Buffer.from([type]), payload]), Buffer.from(key));
   return out;
+}
+
+/** Gear table entry (spec §8.1). */
+export function gearEntry(key: Uint8Array, i: number): Buffer {
+  const out = Buffer.alloc(32);
+  sodium.crypto_generichash(out, Buffer.from([0x67, 0x65, 0x61, 0x72, i]), Buffer.from(key));
+  return out.subarray(0, 8);
 }
 
 // ---------- envelope (spec §6) ----------
@@ -166,27 +185,64 @@ const MAX_PAYLOAD: Record<number, number> = {
   0x80: 4 << 10,
 };
 
-function decompressBounded(frame: Uint8Array, max: number): Buffer {
-  const out: Buffer[] = [];
-  let total = 0;
-  // Window at most the limit rounded up to a power of two (spec §6.2 step 6).
-  const ds = new DecompressStream({ windowLogMax: Math.max(10, Math.ceil(Math.log2(max))) });
-  // Feed in small pieces and stop as soon as the limit is passed (spec §6.2 step 6).
-  let err: unknown;
-  ds.on("data", (b: Buffer) => {
-    total += b.length;
-    if (total > max) {
-      err ??= new FormatError("decompressed payload exceeds limit");
-      ds.destroy();
-    } else out.push(b);
-  });
-  ds.on("error", (e) => (err ??= e));
-  // zstd-napi streams process synchronously inside write() for in-memory input.
-  for (let i = 0; i < frame.length && !err; i += 4096) ds.write(frame.subarray(i, i + 4096));
-  if (!err) ds.end();
-  if (err)
-    throw err instanceof FormatError ? err : new FormatError(`zstd: ${(err as Error).message}`);
-  return Buffer.concat(out);
+/**
+ * One zstd frame and nothing else (spec §6.1), within the size and window limits of §6.2 step 6.
+ * Parses the frame's structure by hand (RFC 8878 §3.1.1) before decompressing, and decompresses
+ * with Node's own zstd rather than the binding core uses, so the two can disagree.
+ */
+export function decompressBounded(frame: Buffer, max: number): Buffer {
+  let pos = 0;
+  const take = (n: number): Buffer => {
+    if (pos + n > frame.length) throw new FormatError("zstd: truncated frame");
+    pos += n;
+    return frame.subarray(pos - n, pos);
+  };
+  if (take(4).readUInt32LE() !== 0xfd2fb528) throw new FormatError("zstd: not a frame");
+  const descriptor = take(1)[0]!;
+  if (descriptor & 0x08) throw new FormatError("zstd: reserved bit set");
+  if (descriptor & 0x03) throw new FormatError("zstd: dictionary ID");
+  const singleSegment = (descriptor & 0x20) !== 0;
+  let window = 0n;
+  if (!singleSegment) {
+    const w = take(1)[0]!;
+    const base = 1n << BigInt(10 + (w >> 3));
+    window = base + (base / 8n) * BigInt(w & 7);
+  }
+  const sizeBytes = [singleSegment ? 1 : 0, 2, 4, 8][descriptor >> 6]!;
+  if (sizeBytes > 0) {
+    const raw = Buffer.alloc(8);
+    take(sizeBytes).copy(raw);
+    const size = raw.readBigUInt64LE() + (sizeBytes === 2 ? 256n : 0n);
+    if (size > BigInt(max)) throw new FormatError("zstd: content size exceeds limit");
+    if (singleSegment) window = size;
+  }
+  const windowLimit = 2 ** Math.max(10, Math.ceil(Math.log2(max)));
+  if (window > BigInt(windowLimit)) throw new FormatError("zstd: window exceeds limit");
+  for (let last = false; !last;) {
+    const header = take(3).readUIntLE(0, 3);
+    last = (header & 1) === 1;
+    const type = (header >> 1) & 3;
+    if (type === 3) throw new FormatError("zstd: reserved block type");
+    take(type === 1 ? 1 : header >> 3); // an RLE block stores one byte
+  }
+  if (descriptor & 0x04) take(4); // checksum
+  if (pos !== frame.length) throw new FormatError("zstd: bytes after the frame");
+  try {
+    return zstdDecompressSync(frame, { maxOutputLength: max });
+  } catch (e) {
+    throw new FormatError(`zstd: ${(e as Error).message}`);
+  }
+}
+
+/** The padded length a writer must produce (spec §6.1) for L bytes of flags, body and 0x80. */
+export function paddedLength(type: number, L: number): number {
+  if (type === 0x01) return Math.ceil(L / 64) * 64;
+  let E = 0;
+  while (2 ** (E + 1) <= L) E++;
+  let S = 1;
+  while (2 ** S <= E) S++;
+  const g = Math.max(1024, 2 ** (E - S));
+  return Math.ceil(L / g) * g;
 }
 
 export interface OpenArgs {
@@ -232,7 +288,8 @@ export function openEnvelope(a: OpenArgs): Buffer {
   let end = pt.length;
   while (end > 0 && pt[end - 1] === 0x00) end--;
   if (end === 0 || pt[end - 1] !== 0x80) throw new FormatError("missing padding marker");
-  if (pt.length - (end - 1) > 4096) throw new FormatError("padding too long");
+  const padding = pt.length - (end - 1);
+  if (padding > 4096 && padding > pt.length / 16) throw new FormatError("padding too long");
   const framed = pt.subarray(0, end - 1);
   if (framed.length < 1) throw new FormatError("missing flags byte");
   const flags = framed[0]!;
@@ -252,6 +309,17 @@ export function openEnvelope(a: OpenArgs): Buffer {
   return payload;
 }
 
+/** Opens a pack record (spec §8.2): the envelope of a chunk without its first two bytes. */
+export function openRecord(
+  record: Uint8Array,
+  type: number,
+  a: Omit<OpenArgs, "envelope" | "expectedType">,
+) {
+  const envelope = Buffer.concat([Buffer.from([0x01, type]), record]);
+  // Only chunks are stored as records; §6.2 step 3 sorts out any other type.
+  return openEnvelope({ ...a, envelope, expectedType: type === 0x11 ? 0x11 : 0x10 });
+}
+
 // ---------- structure checks ----------
 
 type Obj = Record<string, unknown>;
@@ -269,27 +337,146 @@ const bstr = (x: unknown, n: number, what: string): Uint8Array => {
   return x;
 };
 
-export function parseVaultJson(text: string) {
-  const doc = JSON.parse(text) as unknown;
+/**
+ * A strict JSON reader (RFC 8259) that rejects repeated keys and deep nesting (spec §7), which
+ * JSON.parse can't. Scalars go through JSON.parse.
+ */
+function parseJson(text: string): unknown {
+  let i = 0;
+  const bad = (what: string): never => {
+    throw new FormatError(`JSON: ${what} at ${i}`);
+  };
+  const space = () => {
+    while (i < text.length && " \t\n\r".includes(text[i]!)) i++;
+  };
+  const scalar = (re: RegExp): unknown => {
+    re.lastIndex = i;
+    const m = re.exec(text);
+    if (!m) return bad("unexpected character");
+    i = re.lastIndex;
+    try {
+      return JSON.parse(m[0]) as unknown;
+    } catch {
+      return bad("invalid value");
+    }
+  };
+  const STRING = /"(?:[^"\\]|\\.)*"/y;
+  const OTHER = /-?[0-9][0-9.eE+-]*|true|false|null/y;
+  const value = (depth: number): unknown => {
+    space();
+    const c = text[i];
+    if (c === '"') return scalar(STRING);
+    if (c !== "{" && c !== "[") return scalar(OTHER);
+    if (depth > 32) return bad("nested too deeply");
+    i++;
+    const close = c === "{" ? "}" : "]";
+    const arr: unknown[] = [];
+    const entries = new Map<string, unknown>();
+    space();
+    if (text[i] === close) i++;
+    else
+      for (;;) {
+        if (c === "{") {
+          space();
+          if (text[i] !== '"') bad("expected a key");
+          const key = scalar(STRING) as string;
+          if (entries.has(key)) bad("repeated key");
+          space();
+          if (text[i++] !== ":") bad("expected a colon");
+          entries.set(key, value(depth + 1));
+        } else arr.push(value(depth + 1));
+        space();
+        const next = text[i++];
+        if (next === close) break;
+        if (next !== ",") bad("expected a comma");
+      }
+    return c === "{" ? Object.fromEntries(entries) : arr;
+  };
+  const v = value(1);
+  space();
+  if (i !== text.length) bad("text after the document");
+  return v;
+}
+
+export function parseVaultJson(bytes: Uint8Array) {
+  if (bytes.length > 2 * 2 ** 20) throw new FormatError("vault.json over 2 MiB");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new FormatError("vault.json is not UTF-8");
+  }
+  const doc = parseJson(text); // a byte order mark is not JSON, so this rejects it
   if (!isObj(doc)) throw new FormatError("vault.json not an object");
   if (doc.format !== "nautilus-vault" || doc.version !== 1)
     throw new UnsupportedError("vault format/version");
-  if (!Array.isArray(doc.requires)) throw new FormatError("requires");
-  if (doc.requires.length > 0) throw new UnsupportedError(`requires: ${doc.requires.join(", ")}`);
+  const requires = doc.requires;
+  if (!Array.isArray(requires) || requires.some((f) => typeof f !== "string"))
+    throw new FormatError("requires");
+  if (requires.length > 0) throw new UnsupportedError(`requires: ${requires.join(", ")}`);
   if (typeof doc.vaultId !== "string") throw new FormatError("vaultId");
   const vaultId = fromB64u(doc.vaultId);
   if (vaultId.length !== 16) throw new FormatError("vaultId length");
+  if (typeof doc.created !== "string") throw new FormatError("created");
   if (!Array.isArray(doc.keySlots) || doc.keySlots.length === 0) throw new FormatError("keySlots");
   const ids = new Set<string>();
+  const perType = { passphrase: 0, recovery: 0 } as Record<string, number>;
   for (const s of doc.keySlots as unknown[]) {
-    if (!isObj(s) || typeof s.id !== "string" || typeof s.type !== "string")
+    if (
+      !isObj(s) ||
+      typeof s.id !== "string" ||
+      typeof s.type !== "string" ||
+      typeof s.wrappedKey !== "string"
+    )
       throw new FormatError("slot");
     if (fromB64u(s.id).length !== 8) throw new FormatError("slot id length");
     if (ids.has(s.id)) throw new FormatError("duplicate slot id");
     ids.add(s.id);
+    if (Object.hasOwn(perType, s.type) && ++perType[s.type]! > 8)
+      throw new FormatError(`more than 8 ${s.type} slots`);
   }
   if (typeof doc.body !== "string") throw new FormatError("body");
-  return { doc, vaultId, slots: doc.keySlots as Obj[], body: fromB64u(doc.body) };
+  return {
+    doc,
+    vaultId,
+    requires: requires as string[],
+    slots: doc.keySlots as Obj[],
+    body: fromB64u(doc.body),
+  };
+}
+
+/** Opens the vault body and checks that it describes this document (spec §7.3). */
+export function openVaultBody(v: ReturnType<typeof parseVaultJson>, vk: Uint8Array) {
+  const payload = openEnvelope({
+    envelope: v.body,
+    expectedType: 0x02,
+    key: deriveSubkeys(vk).meta,
+    vaultId: v.vaultId,
+    name: "vault.json",
+  });
+  const b = body(payload, "vault body");
+  if (!Number.isInteger(b.rev) || (b.rev as number) < 1) throw new FormatError("rev");
+  if (!Array.isArray(b.requires) || b.requires.some((f) => typeof f !== "string"))
+    throw new FormatError("body requires");
+  if (
+    !Array.isArray(b.slots) ||
+    b.slots.some(
+      (s) =>
+        !isObj(s) ||
+        typeof s.id !== "string" ||
+        typeof s.type !== "string" ||
+        !Number.isInteger(s.created) ||
+        (s.created as number) < 0,
+    )
+  )
+    throw new FormatError("body slots");
+  if (!Array.isArray(b.devices) || !Array.isArray(b.fileRequests))
+    throw new FormatError("body shape");
+  if (b.requires.length > 0) throw new UnsupportedError(`requires: ${b.requires.join(", ")}`);
+  if (v.requires.length !== b.requires.length) throw new AuthError("requires lists differ");
+  const list = (slots: Obj[]) => JSON.stringify(slots.map((s) => [s.id, s.type]));
+  if (list(v.slots) !== list(b.slots as Obj[])) throw new AuthError("slot lists differ");
+  return { payload, body: b };
 }
 
 export function unlock(
@@ -297,70 +484,112 @@ export function unlock(
   secret: { passphrase: string } | { words: string },
 ): Buffer {
   const wanted = "passphrase" in secret ? "passphrase" : "recovery";
-  let lastErr: unknown = new AuthError("no matching slot");
+  const errors: unknown[] = [];
   for (const s of v.slots) {
     if (s.type !== wanted) continue; // unknown types are skipped (spec §7.2)
-    const kek =
-      "passphrase" in secret
-        ? passphraseKek(secret.passphrase, s.kdf)
-        : recoveryKek(wordsToRecoveryKey(secret.words));
     try {
+      const kek =
+        "passphrase" in secret
+          ? passphraseKek(secret.passphrase, s.kdf)
+          : recoveryKek(wordsToRecoveryKey(secret.words));
       const vk = openEnvelope({
         envelope: fromB64u(s.wrappedKey as string),
         expectedType: 0x01,
         key: kek,
         vaultId: v.vaultId,
-        name: `keyslot/${s.id as string}`,
+        name: `keyslot/${wanted}/${s.id as string}`,
       });
       if (vk.length !== 32) throw new FormatError("VK length");
       return vk;
     } catch (e) {
-      lastErr = e;
+      errors.push(e); // a malformed slot is skipped too
     }
   }
-  throw lastErr;
+  if (errors.length === 0) throw new AuthError("no matching slot");
+  throw errors.find((e) => e instanceof AuthError) ?? errors[0];
 }
 
-function readTree(
-  pages: Uint8Array[],
-  loadChunk: (id: Uint8Array, type: number) => Buffer,
-  seen: Set<string>,
-) {
-  const entries: Obj[] = [];
+/** Reads a pack from its trailer: every record, opened, keyed by "type:id" (spec §8.2). */
+export function readPack(pack: Buffer, name: string, keys: Keys, vaultId: Uint8Array) {
+  if (pack.length < 4) throw new FormatError("pack too short");
+  const trailerStart = pack.length - 4 - pack.readUInt32BE(pack.length - 4);
+  if (trailerStart < 0) throw new FormatError("trailerLen");
+  const trailer = body(
+    openEnvelope({
+      envelope: pack.subarray(trailerStart, pack.length - 4),
+      expectedType: 0x20,
+      key: keys.meta,
+      vaultId,
+      name,
+    }),
+    "trailer",
+  );
+  if (!Array.isArray(trailer.chunks)) throw new FormatError("trailer chunks");
+  const chunks = new Map<string, Buffer>();
+  let lastEnd = 0;
+  for (const loc of trailer.chunks as unknown[]) {
+    if (!Array.isArray(loc) || loc.length !== 4) throw new FormatError("chunk-loc");
+    const id = toHex(bstr(loc[0], 32, "chunk id"));
+    const [type, offset, length] = loc.slice(1) as number[];
+    for (const n of [type, offset, length])
+      if (!Number.isInteger(n) || n! < 0) throw new FormatError("chunk-loc number");
+    if (offset! < lastEnd || offset! + length! > trailerStart)
+      throw new FormatError("records overlap, are out of order, or run into the trailer");
+    lastEnd = offset! + length!;
+    const payload = openRecord(pack.subarray(offset, lastEnd), type!, {
+      key: type === 0x10 ? keys.data : keys.meta,
+      vaultId,
+      name: `chunk/${id}`,
+      chunkIdKey: keys.chunkId,
+    });
+    chunks.set(`${type}:${id}`, payload);
+  }
+  return chunks;
+}
+
+type LoadPage = (id: Uint8Array) => Uint8Array;
+
+/**
+ * Reads one folder's pages and everything below it (spec §9). `above` holds the pages of the
+ * folders this one is inside: meeting one of them again is a cycle. A page seen elsewhere is not.
+ */
+export function readTree(pages: unknown, load: LoadPage, above: ReadonlySet<string> = new Set()) {
+  if (!Array.isArray(pages) || pages.length === 0) throw new FormatError("folder without pages");
+  const ids = pages.map((p) => bstr(p, 32, "tree page id"));
+  const within = new Set([...above, ...ids.map(toHex)]);
+  const entries: { entry: Obj; children: ReturnType<typeof readTree> }[] = [];
   let prev: Buffer | null = null;
-  for (const id of pages) {
-    const key = toHex(id);
-    if (seen.has(key)) throw new FormatError("tree cycle");
-    const page = body(loadChunk(id, 0x11), "tree page");
+  for (const id of ids) {
+    if (above.has(toHex(id))) throw new FormatError("tree contains itself");
+    const page = body(load(id), "tree page");
     if (!Array.isArray(page.entries)) throw new FormatError("tree entries");
     for (const e of page.entries as unknown[]) {
       if (!isObj(e)) throw new FormatError("tree entry");
-      const nameBytes =
-        typeof e.name === "string"
-          ? Buffer.from(e.name, "utf8")
-          : Buffer.from(e.name as Uint8Array);
+      if (typeof e.name !== "string" && !(e.name instanceof Uint8Array))
+        throw new FormatError("entry name");
+      const name = Buffer.from(e.name as string); // UTF-8 for a string, a copy for bytes
       if (
-        nameBytes.length === 0 ||
-        nameBytes.includes(0x2f) ||
-        nameBytes.includes(0) ||
-        [".", ".."].includes(nameBytes.toString())
-      ) {
+        name.length === 0 ||
+        name.includes(0x2f) ||
+        name.includes(0) ||
+        [".", ".."].includes(name.toString("latin1"))
+      )
         throw new FormatError("bad entry name");
-      }
-      if (prev && Buffer.compare(prev, nameBytes) >= 0)
+      if (prev && Buffer.compare(prev, name) >= 0)
         throw new FormatError("tree entries out of order or duplicated");
-      prev = nameBytes;
+      prev = name;
       bstr(e.id, 16, "entry id");
+      let children: ReturnType<typeof readTree> = [];
       if (e.kind === "file") {
         if (!Number.isInteger(e.size) || !Array.isArray(e.chunks))
           throw new FormatError("file entry");
       } else if (e.kind === "dir") {
-        if (!Array.isArray(e.tree) || e.tree.length === 0) throw new FormatError("dir entry");
+        children = readTree(e.tree, load, within);
       } else if (e.kind === "symlink") {
         if (typeof e.target !== "string" && !(e.target instanceof Uint8Array))
           throw new FormatError("symlink entry");
-      } else throw new FormatError(`entry kind ${String(e.kind)}`);
-      entries.push(e);
+      } else throw new FormatError("entry kind");
+      entries.push({ entry: e, children });
     }
   }
   return entries;
@@ -405,6 +634,7 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
   const keys: Keys = deriveSubkeys(vk);
   check("subkeys: data", () => eq(keys.data, p.subkeys.data, "data key"));
   check("subkeys: chunk-id", () => eq(keys.chunkId, p.subkeys.chunkId, "chunk-id key"));
+  check("subkeys: chunker", () => eq(keys.chunker, p.subkeys.chunker, "chunker key"));
   check("subkeys: meta", () => eq(keys.meta, p.subkeys.meta, "meta key"));
   check("subkeys: local-db", () => eq(keys.localDb, p.subkeys.localDb, "local-db key"));
   check("recovery: KEK", () =>
@@ -445,23 +675,46 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
       ? undefined
       : "differ",
   );
-  check("argon2id: rejects out-of-bounds parameters", () =>
-    expectError(
-      () =>
-        passphraseKek("x", {
-          alg: "argon2id13",
-          opslimit: 1,
-          memlimit: 64 * 2 ** 20,
-          salt: "AAAAAAAAAAAAAAAAAAAAAA",
-        }),
-      "FormatError",
-    ),
-  );
+  for (const c of p.argon2idBounds) {
+    check(
+      `argon2id: opslimit ${c.opslimit}, memlimit ${c.memlimit} ${c.ok ? "ok" : "refused"}`,
+      () => {
+        const kdf = { alg: "argon2id13", salt: "AAAAAAAAAAAAAAAAAAAAAA", ...c };
+        if (!c.ok) return expectError(() => checkKdf(kdf), "FormatError");
+        checkKdf(kdf);
+      },
+    );
+  }
+  check("chunker: gear table", () => {
+    if (p.gearTable.entries.length !== 256) return "not 256 entries";
+    const key = fromHex(p.gearTable.key);
+    const at = p.gearTable.entries.findIndex(
+      (e: string, i: number) => toHex(gearEntry(key, i)) !== e,
+    );
+    return at < 0 ? undefined : `entry ${at} mismatch`;
+  });
+  check("padding: padded lengths", () => {
+    for (const c of p.paddedLengths)
+      if (paddedLength(c.type, c.unpadded) !== c.padded) return `${c.unpadded} mismatch`;
+  });
   for (const c of p.chunkIds) {
     check(`chunk id: type 0x${c.type.toString(16)}`, () =>
       eq(chunkId(fromHex(c.key), c.type, fromHex(c.payload)), c.id, "chunk ID"),
     );
   }
+
+  // cbor.json
+  const cb = load("cbor.json");
+  for (const c of cb.accepted)
+    check(`cbor: accepts ${c.label}`, () => void cborDecode(fromHex(c.hex)));
+  for (const c of cb.rejected)
+    check(`cbor: rejects ${c.label}`, () => expectError(() => cborDecode(fromHex(c.hex)), c.error));
+  for (const c of cb.bodies)
+    check(`cbor: body, ${c.label}`, () => {
+      const read = () => body(fromHex(c.hex), "body");
+      if (c.error) return expectError(read, c.error);
+      read();
+    });
 
   // envelope.json
   const e = load("envelope.json");
@@ -477,6 +730,9 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
         name: c.name,
         chunkIdKey: keys.chunkId,
       });
+      const L = 2 + (c.compressedBody ?? c.payload).length / 2;
+      if (c.envelope.length / 2 !== 42 + paddedLength(c.type, L))
+        return "not padded as writers must";
       return eq(payload, c.payload, "payload");
     });
     check(`envelope: opening ${c.label} with a different vault ID fails`, () => {
@@ -515,7 +771,7 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
 
   // vault.json
   const vi = load("vault-inputs.json");
-  const v = parseVaultJson(readFileSync(join(dir, "vault.json"), "utf8"));
+  const v = parseVaultJson(readFileSync(join(dir, "vault.json")));
   check("vault: vaultId", () => eq(v.vaultId, vi.vaultId, "vaultId"));
   check("vault: unlock with passphrase", () =>
     eq(unlock(v, { passphrase: vi.passphrase }), vi.vk, "VK"),
@@ -530,17 +786,8 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
     v.slots.some((s) => s.type === "member-x25519") ? undefined : "missing",
   );
   check("vault: body opens and decodes", () => {
-    const vkV = fromHex(vi.vk);
-    const payload = openEnvelope({
-      envelope: v.body,
-      expectedType: 0x02,
-      key: deriveSubkeys(vkV).meta,
-      vaultId: v.vaultId,
-      name: "vault.json",
-    });
-    const b = body(payload, "vault body");
-    if (!Array.isArray(b.devices) || !Array.isArray(b.fileRequests)) return "body shape";
-    const dev = b.devices[0] as Obj;
+    const { payload, body: b } = openVaultBody(v, fromHex(vi.vk));
+    const dev = (b.devices as Obj[])[0]!;
     if (
       toHex(bstr(dev.id, 16, "device id")) !== vi.body.decoded.devices[0].id ||
       dev.name !== "Laptop"
@@ -549,42 +796,55 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
     return eq(payload, vi.body.payload, "body payload");
   });
 
+  // vault-variants.json
+  for (const c of load("vault-variants.json").cases) {
+    check(`vault: ${c.error ? "rejects" : "accepts"} ${c.label}`, () => {
+      let bytes: Buffer = c.hex === undefined ? Buffer.from(c.text, "utf8") : fromHex(c.hex);
+      if (c.padToBytes)
+        bytes = Buffer.concat([bytes, Buffer.alloc(c.padToBytes - bytes.length, 0x20)]);
+      const open = () => {
+        const doc = parseVaultJson(bytes);
+        const key = unlock(
+          doc,
+          c.unlock === "passphrase" ? { passphrase: vi.passphrase } : { words: vi.recoveryWords },
+        );
+        openVaultBody(doc, key);
+        return key;
+      };
+      return c.error ? expectError(open, c.error) : eq(open(), vi.vk, "VK");
+    });
+  }
+
+  // trees.json
+  const tr = load("trees.json");
+  const readTreeCase = (c: { root: string[]; pages: Record<string, string> }) =>
+    readTree(c.root.map(fromHex), (id) => {
+      const page = c.pages[toHex(id)];
+      if (page === undefined) throw new Error("the vector has no such page");
+      return fromHex(page);
+    });
+  const countEntries = (t: ReturnType<typeof readTree>): number =>
+    t.reduce((n, e) => n + 1 + countEntries(e.children), 0);
+  for (const c of tr.accepted)
+    check(`tree: accepts ${c.label}`, () => {
+      const n = countEntries(readTreeCase(c));
+      return n === c.entries ? undefined : `expected ${c.entries} entries, got ${n}`;
+    });
+  for (const c of tr.rejected)
+    check(`tree: rejects ${c.label}`, () => expectError(() => readTreeCase(c), c.error));
+
   // pack.json
   const pk = load("pack.json");
   const vaultIdP = fromHex(pk.vaultId);
-  const packBytes = fromHex(pk.pack.bytes);
-  const chunks = new Map<string, Buffer>();
+  let chunks = new Map<string, Buffer>();
   check("pack: trailer parses and lists all records", () => {
-    const tLen = packBytes.readUInt32BE(packBytes.length - 4);
-    const trailerStart = packBytes.length - 4 - tLen;
-    const trailer = body(
-      openEnvelope({
-        envelope: packBytes.subarray(trailerStart, packBytes.length - 4),
-        expectedType: 0x20,
-        key: keys.meta,
-        vaultId: vaultIdP,
-        name: pk.pack.key,
-      }),
-      "trailer",
-    );
-    let lastEnd = 0;
-    for (const loc of trailer.chunks as [Uint8Array, number, number, number][]) {
-      const [id, type, offset, length] = loc;
-      if (offset < lastEnd || offset + length > trailerStart)
-        return "records overlap or run into trailer";
-      lastEnd = offset + length;
-      const payload = openEnvelope({
-        envelope: packBytes.subarray(offset, offset + length),
-        expectedType: type,
-        key: type === 0x10 ? keys.data : keys.meta,
-        vaultId: vaultIdP,
-        name: `chunk/${toHex(bstr(id, 32, "chunk id"))}`,
-        chunkIdKey: keys.chunkId,
-      });
-      chunks.set(`${type}:${toHex(id)}`, payload);
-    }
+    chunks = readPack(fromHex(pk.pack.bytes), pk.pack.key, keys, vaultIdP);
     return chunks.size === 3 ? undefined : `expected 3 chunks, got ${chunks.size}`;
   });
+  for (const c of pk.malformed)
+    check(`pack: rejects ${c.label}`, () =>
+      expectError(() => readPack(fromHex(c.bytes), pk.pack.key, keys, vaultIdP), c.error),
+    );
   check("pack: index file matches trailer", () => {
     const payload = openEnvelope({
       envelope: fromHex(pk.index.envelope),
@@ -622,7 +882,7 @@ export function verifyAll(dir = VECTOR_DIR): Result[] {
     };
     const out: Obj[] = [];
     for (const root of snap.roots as Obj[]) {
-      for (const ent of readTree(root.tree as Uint8Array[], loadChunk, new Set())) {
+      for (const { entry: ent } of readTree(root.tree, (id) => loadChunk(id, 0x11))) {
         const path = `${root.path as string}/${ent.name as string}`;
         if (ent.kind === "file") {
           const content = Buffer.concat(

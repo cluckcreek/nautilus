@@ -55,6 +55,7 @@ function hkdf(ikm: Uint8Array, info: string): Buffer {
 const SUBKEY_INFO = {
   data: "nautilus/v1/data",
   chunkId: "nautilus/v1/chunk-id",
+  chunker: "nautilus/v1/chunker",
   meta: "nautilus/v1/meta",
   localDb: "nautilus/v1/local-db",
 } as const;
@@ -63,12 +64,14 @@ function subkeys(vk: Uint8Array) {
   return {
     data: hkdf(vk, SUBKEY_INFO.data),
     chunkId: hkdf(vk, SUBKEY_INFO.chunkId),
+    chunker: hkdf(vk, SUBKEY_INFO.chunker),
     meta: hkdf(vk, SUBKEY_INFO.meta),
     localDb: hkdf(vk, SUBKEY_INFO.localDb),
   };
 }
 
-const ARGON_MIN = { opslimit: 2, memlimit: 64 * 1024 * 1024 };
+const MiB = 1024 * 1024;
+const ARGON_MIN = { opslimit: 2, memlimit: 64 * MiB };
 
 function argon2id(
   passphrase: string,
@@ -94,10 +97,27 @@ function chunkId(key: Uint8Array, type: number, payload: Uint8Array): Buffer {
   return out;
 }
 
-/** ISO/IEC 7816-4: 0x80 then zeros up to a multiple of blockSize (always at least one byte). */
-function pad(data: Uint8Array, blockSize: number): Buffer {
-  const padLen = blockSize - (data.length % blockSize);
-  const out = Buffer.alloc(data.length + padLen);
+/** Gear table entry i (spec §8.1): the first 8 bytes of HASH(key = chunker key, "gear" ‖ i). */
+function gearEntry(i: number): Buffer {
+  const out = Buffer.alloc(32);
+  sodium.crypto_generichash(out, cat(utf8("gear"), Buffer.from([i])), keys.chunker);
+  return out.subarray(0, 8);
+}
+
+/** Padded length (spec §6.1) of L bytes of flags, body and 0x80. */
+function paddedLength(type: number, L: number): number {
+  let g = 64;
+  if (type !== 0x01) {
+    const E = Math.floor(Math.log2(L));
+    const S = Math.floor(Math.log2(E)) + 1;
+    g = Math.max(1024, 2 ** (E - S));
+  }
+  return L % g === 0 ? L : L + g - (L % g);
+}
+
+/** ISO/IEC 7816-4: 0x80 then zeros up to the padded length. */
+function pad(data: Uint8Array, type: number): Buffer {
+  const out = Buffer.alloc(paddedLength(type, data.length + 1));
   Buffer.from(data).copy(out);
   out[data.length] = 0x80;
   return out;
@@ -117,7 +137,6 @@ interface SealOpts {
   /** The plaintext bytes after `flags` (already compressed if flags & 1). */
   body: Uint8Array;
   flags?: number;
-  blockSize?: number;
   version?: number;
   /** Override plaintext entirely (for malformed-padding negatives). */
   rawPlaintext?: Uint8Array;
@@ -126,10 +145,9 @@ interface SealOpts {
 function seal(o: SealOpts): Buffer {
   const version = o.version ?? 1;
   const flags = o.flags ?? 0;
-  const blockSize = o.blockSize ?? (o.type === 0x10 || o.type === 0x11 ? 64 : 1024);
   const plaintext = o.rawPlaintext
     ? Buffer.from(o.rawPlaintext)
-    : pad(cat(Buffer.from([flags]), o.body), blockSize);
+    : pad(cat(Buffer.from([flags]), o.body), o.type);
   const ct = Buffer.alloc(plaintext.length + sodium.crypto_aead_xchacha20poly1305_ietf_ABYTES);
   sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
     ct,
@@ -189,6 +207,12 @@ function primitives() {
   const dataPayload = utf8("Hello, Nautilus!\n");
   const treePayload = cbor({ v: 1, entries: [] });
 
+  // Lengths around every place the rule changes: 1 KiB steps, then growing ones from 16 KiB.
+  const lengths = [
+    2, 1023, 1024, 1025, 2048, 16383, 16384, 16385, 32768, 32769, 65536, 65537, 262145, 1048576,
+    1048577, 1234567, 8388610,
+  ];
+
   return {
     description: "Format v1 primitives. All byte strings are hex.",
     subkeys: {
@@ -196,6 +220,7 @@ function primitives() {
       info: SUBKEY_INFO,
       data: hex(keys.data),
       chunkId: hex(keys.chunkId),
+      chunker: hex(keys.chunker),
       meta: hex(keys.meta),
       localDb: hex(keys.localDb),
     },
@@ -218,6 +243,23 @@ function primitives() {
       ],
     },
     argon2id: argon,
+    argon2idBounds: [
+      { opslimit: 2, memlimit: 64 * MiB, ok: true },
+      { opslimit: 10, memlimit: 1024 * MiB, ok: true },
+      { opslimit: 1, memlimit: 64 * MiB, ok: false },
+      { opslimit: 11, memlimit: 64 * MiB, ok: false },
+      { opslimit: 2, memlimit: 64 * MiB - 1024, ok: false },
+      { opslimit: 2, memlimit: 1024 * MiB + 1024, ok: false },
+      { opslimit: 2, memlimit: 64 * MiB + 1, ok: false },
+    ],
+    paddedLengths: [
+      { type: 0x01, unpadded: 34, padded: paddedLength(0x01, 34) },
+      ...lengths.map((L) => ({ type: 0x10, unpadded: L, padded: paddedLength(0x10, L) })),
+    ],
+    gearTable: {
+      key: hex(keys.chunker),
+      entries: Array.from({ length: 256 }, (_, i) => hex(gearEntry(i))),
+    },
     chunkIds: [
       {
         key: hex(keys.chunkId),
@@ -236,6 +278,20 @@ function primitives() {
 }
 
 // ---------- envelope.json ----------
+
+/**
+ * A hand-built zstd frame holding "A" in one raw block: magic, descriptor, window descriptor
+ * (2^windowLog), then optionally a 1-byte dictionary ID.
+ */
+const rawFrame = (windowLog: number, dictionaryId?: number): Buffer =>
+  cat(
+    Buffer.from("28b52ffd", "hex"),
+    Buffer.from([dictionaryId === undefined ? 0x00 : 0x01, (windowLog - 10) << 3]),
+    Buffer.from(dictionaryId === undefined ? [] : [dictionaryId]),
+    Buffer.from([0x09, 0x00, 0x00, 0x41]),
+  );
+/** A skippable frame (RFC 8878 §3.1.2) with 4 bytes of user data. */
+const SKIPPABLE = Buffer.from("502a4d180400000074657374", "hex");
 
 function envelopes() {
   const snapName = `snapshots/${hex(det("env-snapshot-name", 32))}`;
@@ -281,6 +337,16 @@ function envelopes() {
       flags: 1,
       body: bigCompressed,
       payload: bigPayload,
+    },
+    {
+      label: "zstd frame with the largest window its type allows (1 MiB)",
+      type: 0x40,
+      key: "meta",
+      name: snapName,
+      nonce: det("env-nonce-4", 24),
+      flags: 1,
+      body: rawFrame(20),
+      payload: utf8("A"),
     },
   ].map((c) => {
     const key = keys[c.key as "meta" | "data"];
@@ -375,7 +441,60 @@ function envelopes() {
     body: dataPayload,
   });
 
+  const typeSwapped = Buffer.from(good);
+  typeSwapped[1] = 0x30;
+  const noFlags = seal({
+    key: keys.meta,
+    type: 0x40,
+    vaultId,
+    name: snapName,
+    nonce: det("neg-8", 24),
+    body: snapPayload,
+    rawPlaintext: cat(Buffer.from([0x80]), Buffer.alloc(1023)),
+  });
+  const frame = zstd(snapPayload.length >= 64 ? cat(snapPayload, snapPayload) : snapPayload);
+  const badFrames = (
+    [
+      ["truncated zstd frame", frame.subarray(0, frame.length - 3)],
+      ["zstd flag set, body is not a zstd frame", snapPayload],
+      ["zstd flag set, body is empty", Buffer.alloc(0)],
+      ["bytes after the zstd frame", cat(frame, Buffer.from([1, 2, 3]))],
+      ["two zstd frames", cat(frame, frame)],
+      ["a skippable frame alone", SKIPPABLE],
+      ["a skippable frame before the zstd frame", cat(SKIPPABLE, frame)],
+      ["a skippable frame after the zstd frame", cat(frame, SKIPPABLE)],
+      ["zstd frame with a dictionary ID field", rawFrame(20, 0)],
+      ["zstd frame needing a 2 MiB window, over its type's limit", rawFrame(21)],
+      ["zstd frame needing a 128 MiB window", rawFrame(27)],
+    ] as [string, Buffer][]
+  ).map(([label, body], i) => ({
+    label,
+    ...metaBase,
+    envelope: hex(
+      seal({
+        key: keys.meta,
+        type: 0x40,
+        vaultId,
+        name: snapName,
+        nonce: det(`neg-zstd-${i}`, 24),
+        body,
+        flags: 1,
+      }),
+    ),
+    error: "FormatError",
+  }));
+
   const negative = [
+    {
+      label: "type byte changed to the type the reader expects",
+      key: "meta",
+      expectedType: 0x30,
+      name: snapName,
+      envelope: hex(typeSwapped),
+      error: "AuthError",
+    },
+    { label: "no flags byte", ...metaBase, envelope: hex(noFlags), error: "FormatError" },
+    ...badFrames,
     { label: "too short", ...metaBase, envelope: hex(good.subarray(0, 42)), error: "FormatError" },
     { label: "version 2", ...metaBase, envelope: hex(v2), error: "UnsupportedError" },
     {
@@ -445,7 +564,10 @@ function envelopes() {
   };
 }
 
-// ---------- vault.json + vault-inputs.json ----------
+// ---------- vault.json, vault-inputs.json, vault-variants.json ----------
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = Record<string, any>;
 
 function vault() {
   const passphrase = "correct horse battery staple";
@@ -454,16 +576,15 @@ function vault() {
   const recSlotId = b64u(det("slot-recovery-id", 8));
   const kek = argon2id(passphrase, salt, ARGON_MIN.opslimit, ARGON_MIN.memlimit);
 
-  const wrap = (k: Buffer, id: string, label: string) =>
+  const wrap = (k: Buffer, type: string, id: string, label: string, payload: Buffer = vk) =>
     b64u(
       seal({
         key: k,
         type: 0x01,
         vaultId,
-        name: `keyslot/${id}`,
+        name: `keyslot/${type}/${id}`,
         nonce: det(label, 24),
-        body: vk,
-        blockSize: 64,
+        body: payload,
       }),
     );
 
@@ -481,51 +602,63 @@ function vault() {
     expires: createdMs + 7 * 24 * 3600 * 1000,
     folder: "/home/user/Inbox",
   };
-  const bodyPayload = cbor({ v: 1, devices: [laptop], fileRequests: [request] });
-  const body = seal({
-    key: keys.meta,
-    type: 0x02,
-    vaultId,
-    name: "vault.json",
-    nonce: det("vault-body-nonce", 24),
-    body: bodyPayload,
-  });
 
-  const doc = {
+  const passSlot = {
+    id: passSlotId,
+    type: "passphrase",
+    kdf: {
+      alg: "argon2id13",
+      opslimit: ARGON_MIN.opslimit,
+      memlimit: ARGON_MIN.memlimit,
+      salt: b64u(salt),
+    },
+    wrappedKey: wrap(kek, "passphrase", passSlotId, "slot-passphrase-nonce"),
+  };
+  const recSlot = {
+    id: recSlotId,
+    type: "recovery",
+    wrappedKey: wrap(recoveryKek, "recovery", recSlotId, "slot-recovery-nonce"),
+  };
+  const memberSlot = {
+    // Unknown slot types must be skipped and preserved (future shared vaults).
+    id: b64u(det("slot-future-id", 8)),
+    type: "member-x25519",
+    recipient: b64u(det("slot-future-recipient", 32)),
+    wrappedKey: b64u(det("slot-future-wrapped", 64)),
+  };
+
+  const slotRefs = (slots: Json[]) =>
+    slots.map((s) => ({ id: s.id, type: s.type, created: createdMs }));
+  const baseSlots: Json[] = [passSlot, recSlot, memberSlot];
+  const baseBody: Json = {
+    v: 1,
+    rev: 3,
+    requires: [],
+    slots: slotRefs(baseSlots),
+    devices: [laptop],
+    fileRequests: [request],
+    recoveryConfirmed: recSlotId,
+  };
+  const sealBody = (body: Json, label: string, key = keys.meta) =>
+    b64u(
+      seal({
+        key,
+        type: 0x02,
+        vaultId,
+        name: "vault.json",
+        nonce: det(label, 24),
+        body: cbor(body),
+      }),
+    );
+
+  const doc: Json = {
     format: "nautilus-vault",
     version: 1,
     requires: [],
     vaultId: b64u(vaultId),
     created,
-    keySlots: [
-      {
-        id: passSlotId,
-        type: "passphrase",
-        created,
-        kdf: {
-          alg: "argon2id13",
-          opslimit: ARGON_MIN.opslimit,
-          memlimit: ARGON_MIN.memlimit,
-          salt: b64u(salt),
-        },
-        wrappedKey: wrap(kek, passSlotId, "slot-passphrase-nonce"),
-      },
-      {
-        id: recSlotId,
-        type: "recovery",
-        created,
-        wrappedKey: wrap(recoveryKek, recSlotId, "slot-recovery-nonce"),
-      },
-      {
-        // Unknown slot types must be skipped and preserved (future shared vaults).
-        id: b64u(det("slot-future-id", 8)),
-        type: "member-x25519",
-        created,
-        recipient: b64u(det("slot-future-recipient", 32)),
-        wrappedKey: b64u(det("slot-future-wrapped", 64)),
-      },
-    ],
-    body: b64u(body),
+    keySlots: baseSlots,
+    body: sealBody(baseBody, "vault-body-nonce"),
     futureTopLevelField: {
       note: "Readers ignore unknown top-level fields and writers preserve them.",
     },
@@ -546,21 +679,374 @@ function vault() {
     passphraseKek: hex(kek),
     recoveryKek: hex(recoveryKek),
     body: {
-      payload: hex(bodyPayload),
-      decoded: { v: 1, devices: [hexify(laptop)], fileRequests: [hexify(request)] },
+      payload: hex(cbor(baseBody)),
+      decoded: { ...baseBody, devices: [hexify(laptop)], fileRequests: [hexify(request)] },
     },
     expectations: [
       "Unlocking with passphrase or recoveryWords yields vk.",
       "Unlocking with wrongPassphrase fails with AuthError on the passphrase slot.",
       "The member-x25519 slot is skipped, not an error.",
       "Opening body with the meta key derived from vk yields body.payload.",
+      "The body's requires and slots match the document's.",
       "Opening body with vaultId changed in any bit fails with AuthError.",
     ],
   };
 
-  writeFileSync(join(OUT_DIR, "vault.json"), JSON.stringify(doc, null, 2) + "\n");
-  console.log("wrote vault.json");
+  write("vault.json", doc);
   write("vault-inputs.json", inputs);
+
+  // ----- variants -----
+
+  type Unlock = "passphrase" | "recovery";
+  const cases: Json[] = [];
+  const add = (label: string, error: string | null, text: string, unlock: Unlock = "recovery") =>
+    cases.push({ label, unlock, text, error });
+  /** A copy of the document, changed by someone without the vault key. */
+  const edited = (
+    label: string,
+    error: string | null,
+    change: (d: Json) => void,
+    unlock?: Unlock,
+  ) => {
+    const d = structuredClone(doc);
+    change(d);
+    add(label, error, JSON.stringify(d), unlock);
+  };
+  let n = 0;
+  /** A document whose body was resealed, so that only the thing under test is wrong. */
+  const resealed = (
+    label: string,
+    error: string | null,
+    o: { slots?: Json[]; top?: Json; body?: Json; key?: Buffer },
+    unlock?: Unlock,
+  ) => {
+    const slots = o.slots ?? baseSlots;
+    const body: Json = { ...baseBody, slots: slotRefs(slots), ...o.body };
+    for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
+    const sealed = sealBody(body, `variant-body-${n++}`, o.key);
+    add(label, error, JSON.stringify({ ...doc, keySlots: slots, ...o.top, body: sealed }), unlock);
+  };
+  const withKdf = (kdf: Json) => [
+    { ...passSlot, kdf: { ...passSlot.kdf, ...kdf } },
+    ...baseSlots.slice(1),
+  ];
+  const spare = (i: number, type = "recovery") => ({
+    id: b64u(det(`variant-slot-${i}`, 8)),
+    type,
+    wrappedKey: b64u(det(`variant-wrapped-${i}`, 64)),
+  });
+  const spares = (count: number) => Array.from({ length: count }, (_, i) => spare(i));
+
+  // Accepted.
+  add("unchanged", null, JSON.stringify(doc), "passphrase");
+  resealed(
+    "a passphrase slot with out-of-bounds parameters, then a good one: the bad one is skipped",
+    null,
+    { slots: [{ ...withKdf({ memlimit: 8192 * MiB })[0]!, id: spare(90).id }, ...baseSlots] },
+    "passphrase",
+  );
+  resealed("a recovery slot that doesn't authenticate, then a good one", null, {
+    slots: [spare(91), ...baseSlots],
+  });
+  resealed("8 recovery slots, the last one good", null, { slots: [...spares(7), ...baseSlots] });
+  resealed("unknown keys in the body", null, { body: { future: ["x", 1, null] } });
+  const nested = (levels: number) =>
+    JSON.stringify({ ...doc, deep: 0 }).replace(
+      '"deep":0',
+      `"deep":${"[".repeat(levels)}${"]".repeat(levels)}`,
+    );
+  add("arrays nested down to level 32", null, nested(31));
+  add(
+    "same key in two different objects",
+    null,
+    JSON.stringify({ ...doc, x: { a: 1 }, y: { a: 1 } }),
+  );
+  cases.push({
+    label: "exactly 2 MiB, padded with spaces",
+    unlock: "recovery",
+    text: JSON.stringify(doc),
+    padToBytes: 2 * MiB,
+    error: null,
+  });
+
+  // Encoding and structure.
+  cases.push({
+    label: "one byte over 2 MiB",
+    unlock: "recovery",
+    text: JSON.stringify(doc),
+    padToBytes: 2 * MiB + 1,
+    error: "FormatError",
+  });
+  add("byte order mark", "FormatError", `\ufeff${JSON.stringify(doc)}`);
+  const badUtf8 = utf8(JSON.stringify({ ...doc, note: "@" }));
+  badUtf8[badUtf8.lastIndexOf(0x40)] = 0xff;
+  cases.push({
+    label: "invalid UTF-8",
+    unlock: "recovery",
+    hex: hex(badUtf8),
+    error: "FormatError",
+  });
+  add("arrays nested down to level 33", "FormatError", nested(32));
+  const json = JSON.stringify(doc);
+  add("repeated top-level key", "FormatError", json.replace("{", `{"body":"AAAA",`));
+  add(
+    "repeated key, one copy written with an escape",
+    "FormatError",
+    json.replace("{", `{"\\u0062ody":"AAAA",`),
+  );
+  add(
+    "repeated key inside a key slot",
+    "FormatError",
+    json.replace(`"type":"recovery"`, `"type":"recovery","type":"recovery"`),
+  );
+  edited("format is something else", "UnsupportedError", (d) => (d.format = "other"));
+  edited("version 2", "UnsupportedError", (d) => (d.version = 2));
+  edited("vaultId of 15 bytes", "FormatError", (d) => (d.vaultId = b64u(vaultId.subarray(0, 15))));
+  edited("vaultId with base64 padding", "FormatError", (d) => (d.vaultId += "=="));
+  edited("vaultId with non-zero trailing bits", "FormatError", (d) => {
+    // 16 bytes leave 4 unused bits in the 22nd character.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    d.vaultId = d.vaultId.slice(0, 21) + alphabet[alphabet.indexOf(d.vaultId[21]) + 1];
+  });
+  edited("no key slots", "FormatError", (d) => (d.keySlots = []));
+  edited("key slot without wrappedKey", "FormatError", (d) => delete d.keySlots[2].wrappedKey);
+  edited("two slots with the same id", "FormatError", (d) => (d.keySlots[2].id = d.keySlots[1].id));
+  resealed("9 recovery slots", "FormatError", { slots: [...spares(8), ...baseSlots] });
+
+  // Key slots.
+  for (const [label, error, kdf] of [
+    ["opslimit 1", "FormatError", { opslimit: 1 }],
+    ["opslimit 11", "FormatError", { opslimit: 11 }],
+    ["memlimit of 32 MiB", "FormatError", { memlimit: 32 * MiB }],
+    ["memlimit just over 1 GiB", "FormatError", { memlimit: 1024 * MiB + 1024 }],
+    ["memlimit not a multiple of 1024", "FormatError", { memlimit: 64 * MiB + 1 }],
+    ["salt of 15 bytes", "FormatError", { salt: b64u(salt.subarray(0, 15)) }],
+    ["unknown KDF", "UnsupportedError", { alg: "scrypt" }],
+  ] as [string, string, Json][])
+    resealed(label, error, { slots: withKdf(kdf) }, "passphrase");
+  resealed(
+    "no slot of the type being unlocked",
+    "AuthError",
+    { slots: [recSlot, memberSlot] },
+    "passphrase",
+  );
+  for (const size of [31, 33]) {
+    const payload = det("variant-odd-vk", size);
+    const wrappedKey = wrap(recoveryKek, "recovery", recSlotId, `variant-vk-${size}`, payload);
+    resealed(`wrapped key of ${size} bytes`, "FormatError", {
+      slots: [passSlot, { ...recSlot, wrappedKey }],
+    });
+  }
+  resealed("recovery slot sealed under another slot type's binding name", "AuthError", {
+    slots: [{ ...recSlot, wrappedKey: wrap(recoveryKek, "passphrase", recSlotId, "variant-type") }],
+  });
+  edited("slot id changed", "AuthError", (d) => (d.keySlots[1].id = spare(92).id));
+
+  // What the body authenticates.
+  edited("vaultId changed", "AuthError", (d) => {
+    const id = Buffer.from(vaultId);
+    id[0] = id[0]! ^ 0x80;
+    d.vaultId = b64u(id);
+  });
+  resealed("unknown feature required", "UnsupportedError", {
+    top: { requires: ["future-feature"] },
+    body: { requires: ["future-feature"] },
+  });
+  resealed("unknown feature required by the body, removed from the JSON", "UnsupportedError", {
+    body: { requires: ["future-feature"] },
+  });
+  edited("key slot added", "AuthError", (d) => d.keySlots.push(spare(93, "member-x25519")));
+  edited("key slot removed", "AuthError", (d) => d.keySlots.pop());
+  edited("key slots reordered", "AuthError", (d) => d.keySlots.reverse());
+  edited("type of an unknown slot changed", "AuthError", (d) => (d.keySlots[2].type = "member-v2"));
+  const older = [{ ...passSlot, id: spare(94).id }, recSlot, memberSlot];
+  edited(
+    "body from before a passphrase change",
+    "AuthError",
+    (d) => (d.body = sealBody({ ...baseBody, rev: 2, slots: slotRefs(older) }, "variant-splice")),
+    "passphrase",
+  );
+  resealed("body sealed with another key", "AuthError", { key: keys.data });
+  resealed("body with v = 2", "UnsupportedError", { body: { v: 2 } });
+  resealed("body without rev", "FormatError", { body: { rev: undefined } });
+  resealed("body with rev 0", "FormatError", { body: { rev: 0 } });
+  resealed("body without slots", "FormatError", { body: { slots: undefined } });
+  resealed("body without requires", "FormatError", { body: { requires: undefined } });
+
+  write("vault-variants.json", {
+    description:
+      "Documents to read as vault.json and unlock with the passphrase or recovery words of vault-inputs.json. error is null if it must succeed and yield that file's vk; otherwise reading, unlocking or opening the body must fail with that class. The bytes are text as UTF-8, or hex. If padToBytes is present, append spaces (0x20) until the document is that long.",
+    cases,
+  });
+}
+
+// ---------- cbor.json ----------
+
+function cborCases() {
+  return {
+    description:
+      "CBOR items, in hex, that the profile in spec §3 accepts or rejects. Cases under bodies are decoded as a CBOR body, which must carry v = 1 (§14).",
+    accepted: [
+      { label: "0", hex: "00" },
+      { label: "largest one-byte integer, 23", hex: "17" },
+      { label: "24", hex: "1818" },
+      { label: "2^53 - 1", hex: "1b001fffffffffffff" },
+      { label: "-(2^53 - 1)", hex: "3b001ffffffffffffe" },
+      { label: "false, true, null", hex: "83f4f5f6" },
+      { label: "empty text, bytes, array, map", hex: "84604080a0" },
+      { label: "keys sorted by encoding: shorter first", hex: "a261620162616102" },
+      { label: "key of 23 bytes", hex: `a177${"61".repeat(23)}00` },
+    ],
+    rejected: [
+      { label: "23 in two bytes", hex: "1817" },
+      { label: "255 in three bytes", hex: "1900ff" },
+      { label: "65535 in five bytes", hex: "1a0000ffff" },
+      { label: "2^32 - 1 in nine bytes", hex: "1b00000000ffffffff" },
+      { label: "-1 in two bytes", hex: "3800" },
+      { label: "text length in two bytes", hex: "780161" },
+      { label: "2^53", hex: "1b0020000000000000" },
+      { label: "2^64 - 1", hex: "1bffffffffffffffff" },
+      { label: "-(2^53)", hex: "3b001fffffffffffff" },
+      { label: "half float 1.0", hex: "f93c00" },
+      { label: "double 1.5", hex: "fb3ff8000000000000" },
+      { label: "NaN", hex: "f97e00" },
+      { label: "undefined", hex: "f7" },
+      { label: "simple value 16", hex: "f0" },
+      { label: "tag 0 (date string)", hex: "c06130" },
+      { label: "tag 2 (bignum)", hex: "c24101" },
+      { label: "indefinite-length array", hex: "9f00ff" },
+      { label: "indefinite-length map", hex: "bf616100ff" },
+      { label: "indefinite-length text", hex: "7f6161ff" },
+      { label: "indefinite-length bytes", hex: "5f4161ff" },
+      { label: "keys out of order", hex: "a2616201616102" },
+      { label: "duplicate key", hex: "a2616101616102" },
+      { label: "integer map key", hex: "a10100" },
+      { label: "key of 24 bytes", hex: `a17818${"61".repeat(24)}00` },
+      { label: "key __proto__ with an integer", hex: "a1695f5f70726f746f5f5f01" },
+      { label: "key __proto__ with a map", hex: "a1695f5f70726f746f5f5fa0" },
+      { label: "key __proto__ with null", hex: "a1695f5f70726f746f5f5ff6" },
+      { label: "text that isn't UTF-8", hex: "61ff" },
+      { label: "truncated array", hex: "8200" },
+      { label: "truncated bytes", hex: "420a" },
+      { label: "bytes after the item", hex: "0000" },
+      { label: "empty input", hex: "" },
+    ].map((c) => ({ ...c, error: "FormatError" })),
+    bodies: [
+      { label: "v = 1", hex: hex(cbor({ v: 1 })), error: null },
+      { label: "v = 2", hex: hex(cbor({ v: 2 })), error: "UnsupportedError" },
+      { label: "no v", hex: hex(cbor({ x: 1 })), error: "UnsupportedError" },
+      { label: "not a map", hex: hex(cbor([1])), error: "FormatError" },
+    ],
+  };
+}
+
+// ---------- trees.json ----------
+
+function trees() {
+  const id = (label: string) => det(`tree-page-${label}`, 32);
+  const common = { mode: 0o755, mtime: [0, 0] };
+  let n = 0;
+  const entryId = () => det(`tree-entry-${n++}`, 16);
+  const file = (name: string | Buffer) => ({
+    name,
+    kind: "file",
+    id: entryId(),
+    ...common,
+    size: 0,
+    chunks: [],
+  });
+  const dir = (name: string, ...pages: string[]) => ({
+    name,
+    kind: "dir",
+    id: entryId(),
+    ...common,
+    tree: pages.map(id),
+  });
+  const link = (name: string, target: string) => ({
+    name,
+    kind: "symlink",
+    id: entryId(),
+    ...common,
+    target,
+  });
+  const without = (e: Json, key: string) => {
+    const c = { ...e };
+    delete c[key];
+    return c;
+  };
+  /** `pages` maps a label to a page's entries; the root folder is the pages in `root`. */
+  const tree = (label: string, pages: Record<string, Json[]>, root = ["root"]) => ({
+    label,
+    root: root.map((r) => hex(id(r))),
+    pages: Object.fromEntries(
+      Object.entries(pages).map(([k, entries]) => [hex(id(k)), hex(cbor({ v: 1, entries }))]),
+    ),
+  });
+  const bad = (label: string, pages: Record<string, Json[]>, root?: string[]) => ({
+    ...tree(label, pages, root),
+    error: "FormatError",
+  });
+  const notUtf8 = Buffer.from("61ff", "hex");
+
+  return {
+    description:
+      "Directory trees as decrypted, decompressed tree pages (spec §9): root lists the root folder's page IDs, pages maps a page ID to its payload. The IDs are arbitrary labels, not hashes of the payloads, so feed these to the tree reader after the point where it checks chunk IDs. entries is the total number of entries, counted at every place they appear.",
+    accepted: [
+      { ...tree("empty folder", { root: [] }), entries: 0 },
+      {
+        ...tree("files, a folder and a link", {
+          root: [file("a"), dir("b", "sub"), link("c", "../outside")],
+          sub: [file("a")],
+        }),
+        entries: 4,
+      },
+      {
+        ...tree("a folder of two pages", { p1: [file("a"), file("b")], p2: [file("c")] }, [
+          "p1",
+          "p2",
+        ]),
+        entries: 3,
+      },
+      {
+        ...tree("two identical folders sharing a page", {
+          root: [dir("a", "sub"), dir("b", "sub")],
+          sub: [file("x")],
+        }),
+        entries: 4,
+      },
+      {
+        ...tree("names sort by bytes, text and byte strings together", {
+          root: [file("Z"), file("a"), file(notUtf8), file("b"), file("é")],
+        }),
+        entries: 5,
+      },
+    ],
+    rejected: [
+      bad("names out of order", { root: [file("b"), file("a")] }),
+      bad("duplicate name", { root: [file("a"), file("a")] }),
+      bad("same name as text and as bytes", { root: [file("a"), file(utf8("a"))] }),
+      bad("names out of order across pages", { p1: [file("b")], p2: [file("a")] }, ["p1", "p2"]),
+      bad("duplicate name across pages", { p1: [file("a")], p2: [file("a")] }, ["p1", "p2"]),
+      bad("empty name", { root: [file("")] }),
+      bad("name .", { root: [file(".")] }),
+      bad("name ..", { root: [file("..")] }),
+      bad("name .. as bytes", { root: [file(utf8(".."))] }),
+      bad("name with a slash", { root: [file("a/b")] }),
+      bad("name with NUL", { root: [file("a\0b")] }),
+      bad("bad name inside a subfolder", { root: [dir("a", "sub")], sub: [file("..")] }),
+      bad("folder containing itself", { root: [dir("a", "root")] }),
+      bad("folder containing its grandparent", {
+        root: [dir("a", "sub")],
+        sub: [dir("b", "root")],
+      }),
+      bad("file without size", { root: [without(file("a"), "size")] }),
+      bad("file without chunks", { root: [without(file("a"), "chunks")] }),
+      bad("folder without tree", { root: [without(dir("a", "sub"), "tree")] }),
+      bad("folder with no pages", { root: [dir("a")] }),
+      bad("link without target", { root: [without(link("a", "b"), "target")] }),
+      bad("unknown kind", { root: [{ ...file("a"), kind: "socket" }] }),
+    ],
+  };
 }
 
 // ---------- pack.json ----------
@@ -606,11 +1092,13 @@ function pack() {
   });
   const treeId = chunkId(keys.chunkId, 0x11, tree);
 
+  // A record is an envelope without its version and type bytes (spec §8.2).
+  const record = (o: SealOpts) => seal(o).subarray(2);
   const records = [
     {
       id: helloId,
       type: 0x10,
-      env: seal({
+      bytes: record({
         key: keys.data,
         type: 0x10,
         vaultId,
@@ -622,7 +1110,7 @@ function pack() {
     {
       id: bigId,
       type: 0x10,
-      env: seal({
+      bytes: record({
         key: keys.data,
         type: 0x10,
         vaultId,
@@ -635,7 +1123,7 @@ function pack() {
     {
       id: treeId,
       type: 0x11,
-      env: seal({
+      bytes: record({
         key: keys.meta,
         type: 0x11,
         vaultId,
@@ -647,22 +1135,63 @@ function pack() {
   ];
   let offset = 0;
   const locs = records.map((r) => {
-    const loc = [r.id, r.type, offset, r.env.length];
-    offset += r.env.length;
+    const loc = [r.id, r.type, offset, r.bytes.length];
+    offset += r.bytes.length;
     return loc;
   });
 
   const packName = hex(det("pack-name", 32));
   const packKey = `packs/${packName.slice(0, 2)}/${packName}`;
-  const trailer = seal({
-    key: keys.meta,
-    type: 0x20,
-    vaultId,
-    name: packKey,
-    nonce: det("pack-trailer", 24),
-    body: cbor({ v: 1, chunks: locs }),
+  type Loc = [Buffer, number, number, number];
+  const recordBytes = cat(...records.map((r) => r.bytes));
+  const makePack = (chunks: unknown[], label: string, trailerLen?: number) => {
+    const trailer = seal({
+      key: keys.meta,
+      type: 0x20,
+      vaultId,
+      name: packKey,
+      nonce: det(label, 24),
+      body: cbor({ v: 1, chunks }),
+    });
+    return cat(recordBytes, trailer, u32(trailerLen ?? trailer.length));
+  };
+  const packBytes = makePack(locs, "pack-trailer");
+
+  const [l0, l1, l2] = locs as [Loc, Loc, Loc];
+  const bad = (label: string, error: string, chunks: unknown[], trailerLen?: number) => ({
+    label,
+    bytes: hex(makePack(chunks, `pack-bad-${label}`, trailerLen)),
+    error,
   });
-  const packBytes = cat(...records.map((r) => r.env), trailer, u32(trailer.length));
+  const malformed = [
+    bad("records out of order", "FormatError", [l1, l0, l2]),
+    bad("the same record twice", "FormatError", [l0, l0, l1, l2]),
+    bad("overlapping records", "FormatError", [l0, [l1[0], l1[1], l1[2] - 1, l1[3]], l2]),
+    bad("record running into the trailer", "FormatError", [
+      l0,
+      l1,
+      [l2[0], l2[1], l2[2], l2[3] + 1],
+    ]),
+    bad("record beyond the end of the pack", "FormatError", [l0, l1, [l2[0], l2[1], 1e9, l2[3]]]),
+    bad("record too short to be one", "FormatError", [[l0[0], l0[1], l0[2], 40], l1, l2]),
+    bad("record one byte short", "AuthError", [[l0[0], l0[1], l0[2], l0[3] - 1], l1, l2]),
+    bad("data chunk listed as a tree page", "AuthError", [[l0[0], 0x11, l0[2], l0[3]], l1, l2]),
+    bad("record of a type that isn't a chunk", "FormatError", [
+      [l0[0], 0x40, l0[2], l0[3]],
+      l1,
+      l2,
+    ]),
+    bad("record of an unknown type", "UnsupportedError", [[l0[0], 0x55, l0[2], l0[3]], l1, l2]),
+    bad("two records' IDs swapped", "AuthError", [
+      [l1[0], l0[1], l0[2], l0[3]],
+      [l0[0], l1[1], l1[2], l1[3]],
+      l2,
+    ]),
+    bad("chunk-loc with three elements", "FormatError", [l0.slice(0, 3), l1, l2]),
+    bad("trailerLen larger than the pack", "FormatError", locs, 0xffffffff),
+    bad("trailerLen of zero", "FormatError", locs, 0),
+    { label: "pack of 3 bytes", bytes: "000000", error: "FormatError" },
+  ];
 
   const indexKey = `index/${hex(det("index-name", 32))}`;
   const indexPayload = cbor({
@@ -707,6 +1236,9 @@ function pack() {
     },
     index: { key: indexKey, envelope: hex(index), payload: hex(indexPayload) },
     snapshot: { key: snapKey, envelope: hex(snapshot), payload: hex(snapPayload) },
+    malformedNote:
+      "Each malformed pack has the same S3 key as pack. Reading its trailer and opening every record it lists must fail with the given class.",
+    malformed,
     treePayload: hex(tree),
     expectedRestore: [
       { path: "/home/user/Documents/big.txt", kind: "file", mode: 0o644, mtime, content: hex(big) },
@@ -730,6 +1262,8 @@ function pack() {
 
 mkdirSync(OUT_DIR, { recursive: true });
 write("primitives.json", primitives());
+write("cbor.json", cborCases());
 write("envelope.json", envelopes());
 vault();
+write("trees.json", trees());
 pack();

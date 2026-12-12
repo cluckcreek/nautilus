@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                               |
-| -------------------------- | --------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`.     |
-| Reviewer(s)                | Review 1: Claude Opus 5.5 (AI model). This is not the independent sign-off the M0 gate asks for.    |
-| Review dates               | Review 1: 2026-12-11                                                                                |
-| Outcome                    | Review 1: **changes requested**. One high and six medium findings are open (below). Not signed off. |
+| Field                      | Value                                                                                                                                         |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`.                                               |
+| Reviewer(s)                | Review 1: Claude Opus 5.5 (AI model). This is not the independent sign-off the M0 gate asks for.                                              |
+| Review dates               | Review 1: 2026-12-11                                                                                                                          |
+| Outcome                    | Review 1: **changes requested**. All 13 findings have since been addressed (2026-12-12), but nobody has reviewed the changes. Not signed off. |
 
 ## Scope given to reviewers
 
@@ -28,21 +28,66 @@ Severity: **High** breaks a guarantee §2 states. **Medium** is a real weakness,
 cheap to fix now and expensive once the format is frozen. **Low** is a hardening or
 specification gap. **Info** needs no change, but the authors should be aware of it.
 
-| #   | Section                     | Finding                                                                                                                    | Severity | Resolution |
-| --- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------- | ---------- |
-| 1   | §2, §8.1, §8.2, §12         | Pack record boundaries and chunk lengths are visible, so known-file confirmation and per-file sizes leak                   | High     | Open       |
-| 2   | §7.1, §14                   | `requires` is not authenticated: an adversary can strip a feature name and downgrade older readers                         | Medium   | Open       |
-| 3   | §2, §7.3, §7.4              | vault.json rollback can't be detected the way §2 says (ETag), and it reverses revocations and key changes                  | Medium   | Open       |
-| 4   | §7.2, §7.4; `vault.ts`      | Two devices replacing the recovery key at once: one user's confirmed words silently stop working                           | Medium   | Open       |
-| 5   | `verify.ts`                 | The verifier accepts truncated, non-zstd and oversized-window frames, and trailing bytes (its zstd errors arrive too late) | Medium   | Open       |
-| 6   | §5.3; `strength.ts`         | The app's passphrase minimum (zxcvbn score 3, from ~10⁸ guesses) is weak against the §2 adversary, who keeps vault.json    | Medium   | Open       |
-| 7   | §7.2, §14                   | Rules for future slot types: slot fields are not bound, there is no key commitment, and members can't be removed           | Medium   | Open       |
-| 8   | §12                         | §12 leaves out what vault.json's plaintext reveals, and what compression and padding reveal                                | Low      | Open       |
-| 9   | §5.3, §7; `vault.ts`        | The Argon2id bounds don't stop the DoS they're meant to stop: 4 GiB per slot, no limit on slot count                       | Low      | Open       |
-| 10  | §3, §6.1, §7                | Underspecified parsing (JSON duplicates, integer range, zstd framing, bad slots) lets readers disagree                     | Low      | Open       |
-| 11  | §15; `tools/format-vectors` | Vector coverage gaps, and a dead cycle check in the verifier                                                               | Low      | Open       |
-| 12  | §15                         | The verifier is independent code but uses the same libraries as core. An independent cross-check passed (below)            | Info     | Open       |
-| 13  | `core` memory hygiene       | Minor key- and secret-handling nits                                                                                        | Info     | Open       |
+| #   | Section                     | Finding                                                                                                                    | Severity | Resolution                                                                                |
+| --- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------- |
+| 1   | §2, §8.1, §8.2, §12         | Pack record boundaries and chunk lengths are visible, so known-file confirmation and per-file sizes leak                   | High     | Fixed, with a stated residue: pack sizes (§2, §6.1, §8.1, §8.2, §12)                      |
+| 2   | §7.1, §14                   | `requires` is not authenticated: an adversary can strip a feature name and downgrade older readers                         | Medium   | Fixed (§7.1, §7.3, §14)                                                                   |
+| 3   | §2, §7.3, §7.4              | vault.json rollback can't be detected the way §2 says (ETag), and it reverses revocations and key changes                  | Medium   | Fixed (§2, §7.3, §7.5)                                                                    |
+| 4   | §7.2, §7.4; `vault.ts`      | Two devices replacing the recovery key at once: one user's confirmed words silently stop working                           | Medium   | Fixed (§7.2)                                                                              |
+| 5   | `verify.ts`                 | The verifier accepts truncated, non-zstd and oversized-window frames, and trailing bytes (its zstd errors arrive too late) | Medium   | Fixed                                                                                     |
+| 6   | §5.3; `strength.ts`         | The app's passphrase minimum (zxcvbn score 3, from ~10⁸ guesses) is weak against the §2 adversary, who keeps vault.json    | Medium   | Fixed (§5.3)                                                                              |
+| 7   | §7.2, §14                   | Rules for future slot types: slot fields are not bound, there is no key commitment, and members can't be removed           | Medium   | Fixed (§6.3, §7.4, §14.1). Removing members is now a requirement on shared vaults (§14.2) |
+| 8   | §12                         | §12 leaves out what vault.json's plaintext reveals, and what compression and padding reveal                                | Low      | Fixed (§12); slot `created` moved into the body                                           |
+| 9   | §5.3, §7; `vault.ts`        | The Argon2id bounds don't stop the DoS they're meant to stop: 4 GiB per slot, no limit on slot count                       | Low      | Fixed (§5.3, §7, §7.2)                                                                    |
+| 10  | §3, §6.1, §7                | Underspecified parsing (JSON duplicates, integer range, zstd framing, bad slots) lets readers disagree                     | Low      | Fixed (§3, §6.1, §7, §7.2)                                                                |
+| 11  | §15; `tools/format-vectors` | Vector coverage gaps, and a dead cycle check in the verifier                                                               | Low      | Fixed (§15)                                                                               |
+| 12  | §15                         | The verifier is independent code but uses the same libraries as core. An independent cross-check passed (below)            | Info     | Fixed: `tools/format-vectors/crosscheck`, run in CI                                       |
+| 13  | `core` memory hygiene       | Minor key- and secret-handling nits                                                                                        | Info     | Fixed, or documented where inherent                                                       |
+
+The sections after "Resolutions" are Review 1 as written, and describe the spec and code before
+these changes.
+
+### Resolutions (2026-12-12)
+
+Changed by Claude Opus 5.5, the same AI model that did Review 1, so a later reviewer should check
+these as new work. v1 was not frozen and is changed in place: vaults made by earlier development
+builds no longer open.
+
+1. Packs store records without their two header bytes. Everything but key slots is padded by
+   Padmé with a 1 KiB floor. A `nautilus/v1/chunker` subkey seeds the gear table. Three things
+   to look at:
+   - A pack's total size still shows, so a run that uploads one small file gives away its size to
+     within 1 KiB or about 6%. §2 and §12 now say so. Padding whole packs would hide more.
+   - Range requests show record positions to whoever sees requests, such as AWS (§12).
+   - The chunker itself arrives in M1. Only its key and gear table exist and have vectors. How
+     its design stands against ePrint 2025/558 should be reviewed when it is written.
+2. The body repeats `requires`. Readers refuse unknown names in it, and lists that differ.
+3. The body has `rev`, and lists the slots. Every write reseals it. Devices keep an anchor of
+   vault ID, `rev` and body hash. The desktop app stores it and refuses an older or different
+   document until the user accepts it. A first-time device can't detect a rollback.
+4. Replacing a slot fails with `SlotReplacedError` if another device replaced it first. The crash
+   harness has a scenario for it, which fails if the check is removed.
+5. The verifier walks the zstd frame itself and decompresses synchronously with Node's zstd, not
+   core's binding. Each row of the table below is now a vector. While adding them: core took a
+   lone skippable frame for an empty payload. It now rejects it.
+6. The app requires zxcvbn score 4 and suggests six random words (66 bits).
+7. Slot binding names include the type. §14.1 sets rules for new slot types: bind every field and
+   commit to the key. The project decided that a removed member must not be able to read new
+   backups. §14.2 makes that a requirement: members never get the VK, and each removal starts a
+   new key epoch. v1 itself gained one rule for it: devices re-read `vault.json` before and during
+   every run (§7.4). Core has no backup runs until M1, so nothing implements that rule yet. Please
+   check that §14.2 can really be added through `requires`, since that can't be fixed after the
+   freeze.
+8. §12 lists all of it. Writers may skip compression. The app has no setting for that yet.
+9. The maximum is 1 GiB and `opslimit` 10, with at most 8 slots each of type passphrase and
+   recovery. Core refuses to use over half the device's memory, and checks the size of
+   `vault.json` before downloading it.
+10. The spec settles each point, with vectors.
+11. New files `cbor.json`, `vault-variants.json` and `trees.json`, and malformed packs in
+    `pack.json`. The verifier checks for cycles. Core has no pack or tree reader until M1, so
+    only the verifier and the cross-check run those cases today.
+12. `pnpm vectors:crosscheck` is a third reader, in Python. Only zstd is shared (libzstd).
+13. All five points: three code fixes, decompression buffers wiped, and a comment on what can't be.
 
 ### 1. Pack record boundaries and chunk lengths are visible (High)
 

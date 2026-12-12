@@ -28,13 +28,19 @@ export function zstdCompress(src: Uint8Array): Buffer {
 }
 
 const OUT_STEP = binding.dStreamOutSize();
+const FRAME_MAGIC = 0xfd2fb528;
 
 /**
- * Decompresses exactly one zstd frame, failing as soon as output passes `max` or the frame asks
+ * Decompresses exactly one zstd frame (spec §6.1: no skippable frames, no dictionary, nothing
+ * after it), failing as soon as output passes `max` or the frame asks
  * for a window larger than `max` rounded up to a power of two (spec §6.2 step 6), so a small
  * frame can't make us allocate gigabytes.
  */
 export function zstdDecompressBounded(frame: Buffer, max: number): Buffer {
+  // libzstd would take a skippable frame for an empty payload, and leaves dictionary IDs of 0 be.
+  if (frame.length < 5 || frame.readUInt32LE(0) !== FRAME_MAGIC)
+    throw new FormatError("not a zstd frame");
+  if (frame[4]! & 0x03) throw new FormatError("zstd frame names a dictionary");
   dctx ??= new binding.DCtx();
   // Clears any state a previous, failed call left behind, then sets this call's limit.
   dctx.reset(binding.ResetDirective.sessionAndParameters);
@@ -43,20 +49,26 @@ export function zstdDecompressBounded(frame: Buffer, max: number): Buffer {
   let total = 0;
   let pos = 0;
   const out = Buffer.allocUnsafe(Math.min(OUT_STEP, max + 1));
-  for (;;) {
-    let ret: number, produced: number, consumed: number;
-    try {
-      [ret, produced, consumed] = dctx.decompressStream(out, frame.subarray(pos));
-    } catch (e) {
-      throw new FormatError(`invalid zstd frame: ${(e as Error).message}`, { cause: e });
+  try {
+    for (;;) {
+      let ret: number, produced: number, consumed: number;
+      try {
+        [ret, produced, consumed] = dctx.decompressStream(out, frame.subarray(pos));
+      } catch (e) {
+        throw new FormatError(`invalid zstd frame: ${(e as Error).message}`, { cause: e });
+      }
+      pos += consumed;
+      total += produced;
+      if (total > max) throw new FormatError("decompressed payload exceeds the limit for its type");
+      if (produced > 0) parts.push(Buffer.from(out.subarray(0, produced)));
+      if (ret === 0) break; // frame complete
+      if (produced === 0 && consumed === 0) throw new FormatError("truncated zstd frame");
     }
-    pos += consumed;
-    total += produced;
-    if (total > max) throw new FormatError("decompressed payload exceeds the limit for its type");
-    if (produced > 0) parts.push(Buffer.from(out.subarray(0, produced)));
-    if (ret === 0) break; // frame complete
-    if (produced === 0 && consumed === 0) throw new FormatError("truncated zstd frame");
+    if (pos !== frame.length) throw new FormatError("trailing bytes after zstd frame");
+    return Buffer.concat(parts, total);
+  } finally {
+    // The vault body carries file-request private keys, so leave no copies behind.
+    out.fill(0);
+    for (const p of parts) p.fill(0);
   }
-  if (pos !== frame.length) throw new FormatError("trailing bytes after zstd frame");
-  return Buffer.concat(parts, total);
 }

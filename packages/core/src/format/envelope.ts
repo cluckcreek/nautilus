@@ -49,13 +49,22 @@ const NONCE = 24;
 const TAG = 16;
 /** Smallest acceptable envelope (spec §6.2 step 1). */
 export const MIN_ENVELOPE = HEADER + NONCE + TAG + 1;
-const MAX_PADDING = 4096;
+/** Padding a reader always accepts; beyond it, at most 1/16 of the plaintext (spec §6.1). */
+const MIN_PADDING_LIMIT = 4096;
 const FLAG_ZSTD = 0x01;
 const MAGIC = Buffer.from("nautilus", "ascii");
 
-/** Writer block sizes (spec §6.1): 64 for chunks and key slots, 1024 for everything else. */
-const blockSizeFor = (type: EnvelopeType) =>
-  isChunkType(type) || type === EnvelopeType.KeySlot ? 64 : 1024;
+/**
+ * The padded plaintext length for `len` bytes of flags, body and the 0x80 marker (spec §6.1).
+ * Key slots are always 64 bytes. Everything else is rounded up to a multiple of 1 KiB or, above
+ * 16 KiB, of the Padmé granularity 2^(E-S), which hides the length to within about 6%.
+ */
+export function paddedLength(type: EnvelopeType, len: number): number {
+  const E = 31 - Math.clz32(len); // floor(log2 len)
+  const S = 32 - Math.clz32(E); // floor(log2 E) + 1
+  const g = type === EnvelopeType.KeySlot ? 64 : Math.max(1024, 2 ** (E - S));
+  return Math.ceil(len / g) * g;
+}
 
 function aad(version: number, type: number, vaultId: Uint8Array, name: string): Buffer {
   if (vaultId.length !== 16) throw new FormatError("vault ID must be 16 bytes");
@@ -95,9 +104,8 @@ export function sealEnvelope(o: SealOptions): Buffer {
       body = z;
     }
   }
-  const block = blockSizeFor(o.type);
   const unpadded = 1 + body.length;
-  const plaintext = Buffer.alloc(unpadded + (block - (unpadded % block)));
+  const plaintext = Buffer.alloc(paddedLength(o.type, unpadded + 1));
   plaintext[0] = flags;
   plaintext.set(body, 1);
   plaintext[unpadded] = 0x80;
@@ -167,7 +175,8 @@ export function openEnvelope(envelope: Uint8Array, o: OpenOptions): Buffer {
     let end = plaintext.length;
     while (end > 0 && plaintext[end - 1] === 0x00) end--;
     if (end === 0 || plaintext[end - 1] !== 0x80) throw new FormatError("invalid padding");
-    if (plaintext.length - (end - 1) > MAX_PADDING) throw new FormatError("padding too long");
+    if (plaintext.length - (end - 1) > Math.max(MIN_PADDING_LIMIT, plaintext.length / 16))
+      throw new FormatError("padding too long");
     if (end - 1 < 1) throw new FormatError("missing flags byte");
     const flags = plaintext[0]!;
     if (flags & ~FLAG_ZSTD) throw new FormatError("reserved flag bits set");
@@ -190,4 +199,19 @@ export function openEnvelope(envelope: Uint8Array, o: OpenOptions): Buffer {
     // The caller gets its own copy; scrub the working buffer (key slots carry the VK).
     sodium.sodium_memzero(plaintext);
   }
+}
+
+/**
+ * Seals a chunk as a pack stores it (spec §8.2): an envelope without its two header bytes, so a
+ * pack's bytes don't show where records begin. The trailer and index carry the type.
+ */
+export function sealRecord(o: SealOptions): Buffer {
+  if (!isChunkType(o.type)) throw new FormatError("only chunks are stored as pack records");
+  return sealEnvelope(o).subarray(HEADER);
+}
+
+/** Opens a pack record: puts the header back, so the AEAD checks the type, and opens it. */
+export function openRecord(record: Uint8Array, o: OpenOptions): Buffer {
+  if (!isChunkType(o.expectedType)) throw new FormatError("only chunks are stored as pack records");
+  return openEnvelope(Buffer.concat([Buffer.from([ENVELOPE_VERSION, o.expectedType]), record]), o);
 }

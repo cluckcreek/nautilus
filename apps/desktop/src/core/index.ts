@@ -14,6 +14,7 @@ import {
   VAULT_JSON_KEY,
   type PendingRecoveryKey,
   type UnlockedVault,
+  type VaultAnchor,
 } from "@nautilus/core";
 import type { VaultInfo } from "../shared/api.js";
 import type {
@@ -23,6 +24,7 @@ import type {
   CoreResponse,
   CoreResults,
   DeviceInfo,
+  OpenVault,
   StorageConfig,
 } from "../shared/core-protocol.js";
 
@@ -59,6 +61,8 @@ function info(v: UnlockedVault): VaultInfo {
   };
 }
 
+const opened = (v: UnlockedVault): OpenVault => ({ info: info(v), anchor: v.anchor });
+
 function lock(): void {
   pending?.discard();
   pending = null;
@@ -77,11 +81,13 @@ async function register(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   });
 }
 
-async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<VaultInfo> {
+const open = (seen: VaultAnchor | undefined) => openVault(needStore(), { anchor: seen });
+
+async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<OpenVault> {
   lock();
   vault = v;
   await register(v, d);
-  return info(v);
+  return opened(v);
 }
 
 const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults[M]> } = {
@@ -116,21 +122,21 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
   async create(passphrase, device, fastKdf) {
     const kdf = fastKdf ? ARGON2_TEST_PARAMS : await calibrateArgon2();
     const { vault: v, recoveryWords } = await createVault({ store: needStore(), passphrase, kdf });
-    return { recoveryWords, vault: await unlocked(v, device) };
+    return { recoveryWords, ...(await unlocked(v, device)) };
   },
 
   async confirmRecovery(words) {
     const v = needVault();
     await v.confirmRecovery(words);
-    return info(v);
+    return opened(v);
   },
 
-  async unlockWithPassphrase(passphrase, device) {
-    return unlocked(await (await openVault(needStore())).unlockWithPassphrase(passphrase), device);
+  async unlockWithPassphrase(passphrase, device, seen) {
+    return unlocked(await (await open(seen)).unlockWithPassphrase(passphrase), device);
   },
 
-  async unlockWithRecoveryWords(words, device) {
-    return unlocked(await (await openVault(needStore())).unlockWithRecoveryWords(words), device);
+  async unlockWithRecoveryWords(words, device, seen) {
+    return unlocked(await (await open(seen)).unlockWithRecoveryWords(words), device);
   },
 
   async newRecoveryKey() {
@@ -143,7 +149,7 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
     if (!pending) throw new AuthError("no new recovery key is waiting to be confirmed");
     await pending.confirm(words);
     pending = null;
-    return info(needVault());
+    return opened(needVault());
   },
 
   async discardNewRecoveryKey() {

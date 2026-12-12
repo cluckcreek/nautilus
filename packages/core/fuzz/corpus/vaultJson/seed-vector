@@ -8,30 +8,27 @@
     {
       "id": "2kKEOUon33M",
       "type": "passphrase",
-      "created": "2026-11-24T12:00:00Z",
       "kdf": {
         "alg": "argon2id13",
         "opslimit": 2,
         "memlimit": 67108864,
         "salt": "_H20S1j06JkykrF2sELPwg"
       },
-      "wrappedKey": "AQF4p-pzoy7V57T48ULrXY3zn7U05xPWu-x7aiamIlEdIyP8aAQ38vr3ZJuZG86Tiu9QnrlUcD6OeTB1qjEN1B9LSqTMuFpHLK0zdAXb2zETZuIIQXI0Ows3Z6zjBQXFZPhR8Pmy1IJB-Q"
+      "wrappedKey": "AQF4p-pzoy7V57T48ULrXY3zn7U05xPWu-x7aiamIlEdIyP8aAQ38vr3ZJuZG86Tiu9QnrlUcD6OeTB1qjEN1B9LSqTMuFpHLK0zdAXb2zETZuIIQXI0Ows34SFVpSI-80GEDYxB95upmg"
     },
     {
       "id": "kyhACynC34Q",
       "type": "recovery",
-      "created": "2026-11-24T12:00:00Z",
-      "wrappedKey": "AQHUBRSQ2_RNshkOUvA59PJGVyTwcPzs7Yh00u8qW4AyAVYRkVEy9Jxo8yZtB1j6caQ-GcNeBuEvMOe_86FYfvg7NGiomJigb0IvGewKBsNhkYtVAGj3bmgXABe65dZJ-7dSViZ0XfwzVg"
+      "wrappedKey": "AQHUBRSQ2_RNshkOUvA59PJGVyTwcPzs7Yh00u8qW4AyAVYRkVEy9Jxo8yZtB1j6caQ-GcNeBuEvMOe_86FYfvg7NGiomJigb0IvGewKBsNhkYtVAGj3bmgXsSrqRcKFf8-ISPr-Z5HYqg"
     },
     {
       "id": "iWIxHSweF78",
       "type": "member-x25519",
-      "created": "2026-11-24T12:00:00Z",
       "recipient": "vtBP6Ao4nh5Ki0KKw17rkS5SXY_aZ7X8YQieA8phrvw",
       "wrappedKey": "LdpmsIwT1O5nqyQMCR_QDFx_CSrFKzJETFqO4ZLPGIS8_LN7lv2mgQn6azChB3fG3Oubu0u2aIx36zbRxnvZrg"
     }
   ],
-  "body": "AQLOXHrJ4Y64XNNsgtNRykalC3Da9tTyJ2yzVgKSZ7wTdm0nDz7NnAaQ_uvo0Y2dRRNNcEEgRIQR8z-fkrDtC5uw6OU1UV6ebVJTVQQHolWs7RmVWwwIMT1RWJGj8iWZzncM6WdNEudRQM80fdaC081O_J3E9_BH0g1G-5hIm6Y84GiKWRqYIle2cx-pKLwXvt79fQXyuymIvuqDV7r86UgOzR8cwhJqnyXXzWekzAopZRRIoU4gSPqxp6jA2UgU7drgC_jFEfkwZ7zx8zIJQUClsOeDw7PXpI3Qos8152Sd-0Cx66kWI3cBfvnjRzU0fhsCrzhdO2n8ntWqMwPoVMJpQN77aOKsDHp5k_k-Xnjwa0w3J806byi9YWL9h_ra4aiaLvl2X5b4c3eXy7K_DfhY0VlQuelHUqGTNWwvZIWJYTIBiUzQmyRXuerN7o9iGwMriKj5Rj-hxWLl13hapwwks-EYfoTC2J9PuDtcbs07wCNxlJJSFRX7k166dIxUn-rPDG_BlkIO6G30ECtJOGe4t7FDr57Oxfg4ILJ_1T7RILwnRk7BJcLatdmzQ0pTZ_oAm2Z1mCtwltH_LfXxmiy9LeHpM_tSytLIwKWCXoSYILCnOAPQ653KSps8V15hQfben3h-V-X8VCM-64zDOsGx_1rn3wynGcM4k7jC-GzIjWlcZ7wWpaFAot1m7H7GLHYPbWTR7wlsyCBhKq3VsXIpI8K9hODCdxz85Xf7fvQlPYiSGg_NKrjLHjmDEnC7i13TCogpcVsoDiBUl7eCuSV0mGg1aZw7Yg0zvzz4Bu5H5MgOabJ8t1BNVc_bpPJlU3drlbYMDBn3mhjcHisJhg1i1sfvHb3_HRj7l_0FCNPdNdG56kxp1nij2NPKlWVhfEyBWNRBjk93nW76N4IR86Zsgmv3Z4n8BXrU9qh3k1l8nI6DzUTWk72Gw8HJP66Hv15sTUhyiy7Jn_vYrEgOzJaKNLMLvtJbIp9tHKRq2dfvHKBBeZO9MuHTRIVrz9NO8EchjVxJX3kzntNG7ayqmJnZ_F-rb7NwCDh0F4RpCcuRaNqWCeOzF5MadmQLLjg8KL5ETBMhtBF0C0vuuhaCkSZaXC_OCAcvvLEqh8iStj9m2PoVlWn-KBT4mECWRiMp8pt8ROPWKMf2MSf7GD7LcG9748IKlLWNxgiuFKtduMyeKB6Z2Kzefrqo__L6rVAiUgeWvpra_RVULd29puDfnLF93RQyDsnAdXbgDz_IREDS_R1yi3WBb5fyN10ydYXM0WDlXBy7T6AGFdEAxysbau6MgNR2WiHibasQFZ_ruwuIPWGMD1gNenBD_kL3_dIrp3xmeFCmzhnYe-th5bOTcqPykb2CPjhLbDpxXwbltRdxTWHGm7Z3CQ19-uNTDb3KkWEJ2Wogu1URAA",
+  "body": "AQLOXHrJ4Y64XNNsgtNRykalC3Da9tTyJ2yzUgKSZ7gFdm1NCSjSctaBFCzakTe3YlNcps4akxkY1UocGqrtG5OYqT1K7EKtfoeQ9VMvA8V1pvUo-ef9ifwAXmzOb0SI1gx45UhvBux0P5oVbc2LxslC6p3Dg4YiodYs9bAtlrQw6BbYPGpPSkmYAD1tI7EYhwgImbN-3-7jUtI8AwGwZTkA2Acc_0AMaOwCAlw-1_k5umiZK6CSf3qDsKgUTzsIx1NQ3MC_phzkd7zj-zsIGtdReqs8B-yQ1dZparOxB9zIw6auzMuKaF5D9pGTq5ejvFnubOjG4Btfz-x4iI-FU54wI9j6ceiqGFN5l-g1NR2RDopfLow6CExnHGbV4uGzhNnu5bpq8hYUFR77ruDafI09oi0jOE8lO8XDtNCzmlqawx_aiZfwWRi-pYm9m-06O0ikc0gDTJzdVQBfyt21LaUTM9Ktcz0Oq-QBVP3iNdL_pFMD_eQKNcrhEYEqq_P_eF6EQu7uFqWeJVqU1p9il4-y7FVtANp4o55XTNYap07-SNNKI2G0VqeompDdISUrAJly_gcB_U9rltH-j_icwCzaSJmZWok3ucnIwKQgb_1GIMHVXWC_nfi4M9hTOTgIM5u7-xMVLo29F1pQqL_3a0Gx_1rn3wynGcM4k7jC-GzIjWlcZ7wWpaFAot1m7H7GLHYPbWTR7wlsyCBhKq3VsXIpI8K9hODCdxz85Xf7fvQlPYiSGg_NKrjLHjmDEnC7i13TCogpcVsoDiBUl7eCuSV0mGg1aZw7Yg0zvzz4Bu5H5MgOabJ8t1BNVc_bpPJlU3drlbYMDBn3mhjcHisJhg1i1sfvHb3_HRj7l_0FCNPdNdG56kxp1nij2NPKlWVhfEyBWNRBjk93nW76N4IR86Zsgmv3Z4n8BXrU9qh3k1l8nI6DzUTWk72Gw8HJP66Hv15sTUhyiy7Jn_vYrEgOzJaKNLMLvtJbIp9tHKRq2dfvHKBBeZO9MuHTRIVrz9NO8EchjVxJX3kzntNG7ayqmJnZ_F-rb7NwCDh0F4RpCcuRaNqWCeOzF5MadmQLLjg8KL5ETBMhtBF0C0vuuhaCkSZaXC_OCAcvvLEqh8iStj9m2PoVlWn-KBT4mECWRiMp8pt8ROPWKMf2MSf7GD7LcG9748IKlLWNxgiuFKtduMyeKB6Z2Kzefrqo__L6rVAiUgeWvpra_RVULd29puDfnLF93RQyDsnAdXbgDz_IREDS_R1yi3WBb5fyN10ydYXM0WDlXBy7T6AGFdEAxysbau6MgNR2WiHibasQFZ_ruwuIPWGMD1gNenBD_kL3_dIrp3xmeFCmzhnYe-th5bOTcqPykb2CPjhLbDpxXwbltRdxTWHGm7Z3CQ19oiR8nRxJzIZcpj-d9fKwdg",
   "futureTopLevelField": {
     "note": "Readers ignore unknown top-level fields and writers preserve them."
   }

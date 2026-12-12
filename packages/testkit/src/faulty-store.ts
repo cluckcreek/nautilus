@@ -1,6 +1,7 @@
 import {
   ConflictError,
   NautilusError,
+  type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
@@ -145,12 +146,12 @@ class FaultyStore implements ObjectStore {
     readonly client: number,
   ) {}
 
-  get(key: string): Promise<StoredObject> {
+  get(key: string, opts?: GetOptions): Promise<StoredObject> {
     return this.injector.run(
       this.client,
       "get",
       key,
-      () => this.injector.inner.get(key),
+      () => this.injector.inner.get(key, opts),
       (v, keep) => ({ ...v, body: v.body.subarray(0, Math.floor(v.body.length * keep)) }),
     );
   }

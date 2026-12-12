@@ -35,7 +35,7 @@ import {
   type Result,
   type Results,
 } from "../shared/api.js";
-import type { DeviceInfo, StorageConfig } from "../shared/core-protocol.js";
+import type { DeviceInfo, OpenVault, StorageConfig } from "../shared/core-protocol.js";
 import { ConfigFile } from "./config.js";
 import { CoreHost } from "./core-host.js";
 import { SafeStorageSecretStore } from "./secret-store.js";
@@ -170,6 +170,14 @@ async function device(): Promise<DeviceInfo> {
   }
 }
 
+/** Saves what vault.json looked like, so an older copy is noticed next time (spec §7.5). */
+async function remember({ anchor }: OpenVault): Promise<void> {
+  const c = await config.load();
+  if (c.storage) await config.save({ ...c, storage: { ...c.storage, seen: anchor } });
+}
+
+const lastSeen = async () => (await config.load()).storage?.seen;
+
 async function state(): Promise<AppState> {
   if (keychainProblem) return { stage: "no-keychain", message: keychainProblem };
   const c = await config.load();
@@ -238,28 +246,42 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
 
   async createVault(passphrase) {
     const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
+    await remember(r);
     return { recoveryWords: r.recoveryWords, state: await state() };
   },
 
   async confirmRecovery(words) {
-    await core.call("confirmRecovery", words);
+    await remember(await core.call("confirmRecovery", words));
     return state();
   },
 
   async unlockWithPassphrase(passphrase) {
-    await core.call("unlockWithPassphrase", passphrase, await device());
+    await remember(
+      await core.call("unlockWithPassphrase", passphrase, await device(), await lastSeen()),
+    );
     return state();
   },
 
   async unlockWithRecoveryWords(words) {
-    await core.call("unlockWithRecoveryWords", words, await device());
+    await remember(
+      await core.call("unlockWithRecoveryWords", words, await device(), await lastSeen()),
+    );
     return state();
+  },
+
+  async acceptVaultChange() {
+    const c = await config.load();
+    if (c.storage) {
+      const { seen: _forgotten, ...storage } = c.storage;
+      void _forgotten;
+      await config.save({ ...c, storage });
+    }
   },
 
   newRecoveryKey: () => core.call("newRecoveryKey"),
 
   async confirmNewRecoveryKey(words) {
-    await core.call("confirmNewRecoveryKey", words);
+    await remember(await core.call("confirmNewRecoveryKey", words));
     return state();
   },
 

@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -7,9 +8,10 @@ import {
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
-import { ConflictError, NautilusError, NotFoundError } from "../errors.js";
+import { ConflictError, FormatError, NautilusError, NotFoundError } from "../errors.js";
 import {
   OCTET_STREAM,
+  type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
@@ -76,10 +78,16 @@ export class S3Store implements ObjectStore {
     this.#client = opts.client ?? new S3Client(config);
   }
 
-  async get(key: string): Promise<StoredObject> {
+  async get(key: string, opts?: GetOptions): Promise<StoredObject> {
     try {
       const r = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: key }));
       if (!r.Body || !r.ETag) throw new NautilusError(`S3 returned no body or ETag for ${key}`);
+      // HTTP holds the body to ContentLength, so checking it bounds what we read into memory.
+      const max = opts?.maxBytes;
+      if (max !== undefined && !(r.ContentLength !== undefined && r.ContentLength <= max)) {
+        (r.Body as Readable).destroy();
+        throw new FormatError(`${key} is larger than ${max} bytes`);
+      }
       return { body: Buffer.from(await r.Body.transformToByteArray()), etag: r.ETag };
     } catch (e) {
       if (e instanceof NautilusError) throw e;

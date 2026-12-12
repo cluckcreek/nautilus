@@ -32,6 +32,8 @@ export const methods = {
   confirmRecovery: z.tuple([words]),
   unlockWithPassphrase: z.tuple([passphrase]),
   unlockWithRecoveryWords: z.tuple([words]),
+  /** The user says an older or different vault.json is expected: forget the one seen before. */
+  acceptVaultChange: z.tuple([]),
   newRecoveryKey: z.tuple([]),
   confirmNewRecoveryKey: z.tuple([words]),
   discardNewRecoveryKey: z.tuple([]),
@@ -70,6 +72,7 @@ export interface Results {
   confirmRecovery: AppState;
   unlockWithPassphrase: AppState;
   unlockWithRecoveryWords: AppState;
+  acceptVaultChange: void;
   newRecoveryKey: { recoveryWords: string };
   confirmNewRecoveryKey: AppState;
   discardNewRecoveryKey: void;

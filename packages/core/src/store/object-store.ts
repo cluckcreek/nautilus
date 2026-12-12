@@ -16,6 +16,11 @@ export interface StoredObject {
   etag: string;
 }
 
+export interface GetOptions {
+  /** Throw FormatError, without downloading the body, if the object is larger than this. */
+  maxBytes?: number;
+}
+
 export interface PutOptions {
   /** Defaults to application/octet-stream (spec §13). */
   contentType?: string;
@@ -28,7 +33,7 @@ export interface ListOptions {
 
 export interface ObjectStore {
   /** Throws NotFoundError if the key doesn't exist. */
-  get(key: string): Promise<StoredObject>;
+  get(key: string, opts?: GetOptions): Promise<StoredObject>;
   /** Returns null if the key doesn't exist. */
   head(key: string): Promise<ObjectInfo | null>;
   /** Creates the object. Throws ConflictError if the key already exists. */

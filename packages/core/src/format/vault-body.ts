@@ -20,18 +20,51 @@ export interface FileRequestRecord extends CborMap {
   folder: string;
 }
 
+/** The body's authenticated record of one key slot (spec §7.3). Unknown keys are preserved. */
+export interface SlotRecord extends CborMap {
+  id: string;
+  type: string;
+  created: number;
+}
+
 export interface VaultBody extends CborMap {
   v: 1;
+  /** Goes up by one with every write of vault.json (spec §7.5). */
+  rev: number;
+  /** Must equal the document's plaintext `requires`. */
+  requires: string[];
+  /** Must list the document's key slots, in order. */
+  slots: SlotRecord[];
   devices: DeviceRecord[];
   fileRequests: FileRequestRecord[];
   /** The id of the recovery slot whose words the user confirmed (spec §7.3). */
   recoveryConfirmed?: string;
 }
 
-export const emptyVaultBody = (): VaultBody => ({ v: 1, devices: [], fileRequests: [] });
+export const emptyVaultBody = (slots: SlotRecord[] = []): VaultBody => ({
+  v: 1,
+  rev: 1,
+  requires: [],
+  slots,
+  devices: [],
+  fileRequests: [],
+});
 
 export function parseVaultBody(payload: Uint8Array): VaultBody {
   const m = decodeBody(payload, "vault body");
+  const rev = uint(m, "rev");
+  if (rev < 1) throw new FormatError("rev starts at 1");
+  const requires = array(m, "requires").map((r) => {
+    if (typeof r !== "string") throw new FormatError("requires must hold text strings");
+    return r;
+  });
+  const slots = array(m, "slots").map((s, i) => {
+    if (!isMap(s)) throw new FormatError(`slots[${i}] must be a map`);
+    tstr(s, "id");
+    tstr(s, "type");
+    uint(s, "created");
+    return s as SlotRecord;
+  });
   const devices = array(m, "devices").map((d, i) => {
     if (!isMap(d)) throw new FormatError(`devices[${i}] must be a map`);
     bstr(d, "id", 16);
@@ -52,7 +85,7 @@ export function parseVaultBody(payload: Uint8Array): VaultBody {
     return r as FileRequestRecord;
   });
   if (m.recoveryConfirmed !== undefined) tstr(m, "recoveryConfirmed");
-  return { ...m, v: 1, devices, fileRequests };
+  return { ...m, v: 1, rev, requires, slots, devices, fileRequests };
 }
 
 export function encodeVaultBody(body: VaultBody): Buffer {

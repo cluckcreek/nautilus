@@ -69,6 +69,18 @@ jobs:
       - uses: ./.github/actions/setup
       - run: pnpm crash --from 1 --seeds 100 --mode ${{ matrix.mode }}
 
+  crosscheck:
+    name: Test vectors (Python, other libraries)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --disable-pip-version-check -r tools/format-vectors/crosscheck/requirements.txt
+      - run: python3 tools/format-vectors/crosscheck/crosscheck.py
+
   cloudformation:
     name: CloudFormation lint
     runs-on: ubuntu-24.04

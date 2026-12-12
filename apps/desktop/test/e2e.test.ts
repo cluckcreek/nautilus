@@ -8,7 +8,12 @@ import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CreateBucketCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  CreateBucketCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { _electron, type ElectronApplication, type Page } from "playwright-core";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -51,14 +56,15 @@ async function close(app: ElectronApplication) {
   open = open.filter((a) => a !== app);
 }
 
+const s3 = new S3Client({
+  endpoint,
+  region: "us-east-1",
+  forcePathStyle: true,
+  credentials: { accessKeyId: "any", secretAccessKey: "any" },
+});
+
 async function newBucket(): Promise<string> {
   const name = `e2e-${Math.random().toString(36).slice(2, 10)}`;
-  const s3 = new S3Client({
-    endpoint,
-    region: "us-east-1",
-    forcePathStyle: true,
-    credentials: { accessKeyId: "any", secretAccessKey: "any" },
-  });
   await s3.send(new CreateBucketCommand({ Bucket: name }));
   return name;
 }
@@ -268,6 +274,29 @@ describe.runIf(enabled)("desktop app", () => {
     await unlocked(page);
     expect(await page.locator(".banner").count()).toBe(0);
     expect(await page.locator(".facts").textContent()).toContain("Confirmed");
+  });
+
+  it("warns when an old vault.json is put back, and unlocks it only if the user says so", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    let { app, page } = await launch(userData);
+    await connect(page, bucket);
+    const words = await createVault(page);
+    const at = { Bucket: bucket, Key: "vault.json" };
+    const old = await (await s3.send(new GetObjectCommand(at))).Body!.transformToByteArray();
+    await typeWords(page, words); // writes a newer vault.json
+    await unlocked(page);
+    await close(app);
+
+    await s3.send(new PutObjectCommand({ ...at, Body: old }));
+    ({ app, page } = await launch(userData));
+    await unlock(page, "passphrase", PASS);
+    await expect.poll(() => page.getByRole("alert").textContent()).toContain("older than the one");
+    await shot(page, "7-rolled-back");
+    await page.getByRole("button", { name: "I restored this copy myself" }).click();
+    await expect.poll(() => page.getByRole("alert").count()).toBe(0);
+    await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await unlocked(page);
   });
 
   it("refuses to run without a real keychain", async () => {

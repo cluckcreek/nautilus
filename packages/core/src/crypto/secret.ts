@@ -73,6 +73,9 @@ export function secureFree(buf: Buffer): void {
  * several pages that garbage collection releases too late, so a process that makes many keys
  * without disposing them runs out of mappings (about 16k keys on Linux defaults). Keys live only in the Node
  * process that runs the engine and must never be sent to a renderer.
+ *
+ * What this can't cover: JavaScript strings (passphrases, recovery words) are immutable and stay
+ * in the heap until garbage collected, and OpenSSL's copies inside hkdfSync are its own to wipe.
  */
 export class SecretKey {
   #buf: Buffer | null;

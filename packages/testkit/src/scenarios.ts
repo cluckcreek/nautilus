@@ -296,6 +296,55 @@ export const scenarios: Record<string, Scenario> = {
     },
   },
 
+  "replace-recovery-race": {
+    name: "replace-recovery-race",
+    description: "Two devices replace the recovery key at once; no confirmed words are discarded.",
+    clients: 2,
+    allowedErrors: ["SlotReplacedError"],
+    setup: baseVault,
+    async run({ store, ctx, report }) {
+      const v = await (await openVault(store)).unlockWithPassphrase(ctx.pass as string);
+      try {
+        const replacing = v.document.slotsOfType("recovery")[0]!.id;
+        const pending = v.newRecoveryKey();
+        report({ newWords: pending.words, replacing });
+        const words = pending.words;
+        await pending.confirm(words);
+        report({ wrote: v.body.recoveryConfirmed! });
+      } finally {
+        v.lock();
+      }
+    },
+    async check(c) {
+      await checkVault(c.store, [P1], undefined);
+      const locked = await openVault(c.store);
+      const held = locked.document.slotsOfType("recovery");
+      expect(held.length === 1, `${held.length} recovery slots`);
+      const said = c.outcomes.map((o) => Object.assign({}, ...o.reports) as Ctx);
+      const words = [c.ctx.words as string, ...said.map((s) => s.newWords as string | undefined)];
+      let opening = 0;
+      for (const w of words) {
+        if (!w) continue;
+        try {
+          (await locked.unlockWithRecoveryWords(w)).lock();
+          opening++;
+        } catch (e) {
+          if (!(e instanceof AuthError)) throw e;
+        }
+      }
+      expect(opening === 1, `${opening} sets of recovery words open the vault`);
+      // Told "done", a device's words work, unless the other one replaced them knowingly.
+      c.outcomes.forEach((o, i) => {
+        if (o.status !== "ok") return;
+        const mine = said[i]!.wrote;
+        expect(
+          held[0]!.id === mine || said[1 - i]!.replacing === mine,
+          `client ${i}'s confirmed words were discarded`,
+        );
+      });
+    },
+  },
+
   "update-body": {
     name: "update-body",
     description: "One device appends itself to the device registry (non-idempotent mutation).",

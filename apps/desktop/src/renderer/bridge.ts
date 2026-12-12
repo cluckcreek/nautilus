@@ -38,11 +38,18 @@ export function explain(e: unknown, context: "connect" | "passphrase" | "words" 
       return "Couldn't reach AWS. Check your internet connection.";
   }
   if (err.name === "AuthError") {
+    // The passphrase or words were right; the document around them was not.
+    if (/changed outside Nautilus/.test(m))
+      return "The vault file in this bucket was modified by something other than Nautilus, so it can't be trusted. Nautilus hasn't changed it.";
     if (context === "passphrase") return "That passphrase doesn't unlock this vault.";
     if (context === "words") return "Those words don't match this vault's recovery key.";
   }
   if (err.name === "FormatError" && context === "words")
     return "Those aren't valid recovery words. Check each word and that there are 24 of them.";
+  if (err.name === "SlotReplacedError")
+    return "The recovery key was changed on another device in the meantime, so nothing was changed here. The words confirmed on that device are the ones that work.";
+  if (err.name === "RollbackError")
+    return "The vault in this bucket is older than the one this computer last opened, or is a different vault. Someone may have put an old copy back, which can bring back a passphrase or recovery key you replaced.";
   if (err.name === "VaultExistsError") return "This bucket already has a vault. Unlock it instead.";
   return `Something went wrong: ${m}`;
 }

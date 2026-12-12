@@ -56,6 +56,11 @@ describe("error explanations", () => {
     expect(explain(err("AuthError", "x"), "words")).toContain("don't match");
     expect(explain(err("FormatError", "x"), "words")).toContain("aren't valid");
     expect(explain(err("VaultExistsError", "x"), "other")).toContain("already has a vault");
+    expect(
+      explain(err("AuthError", "vault.json's key slots were changed outside Nautilus"), "words"),
+    ).toContain("modified by something other");
+    expect(explain(err("SlotReplacedError", "x"), "words")).toContain("another device");
+    expect(explain(err("RollbackError", "x"), "passphrase")).toContain("older than the one");
     expect(explain(err("Weird", "boom"), "other")).toBe("Something went wrong: boom");
   });
 });

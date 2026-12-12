@@ -265,3 +265,16 @@ button:disabled {
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+.suggestion {
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.suggestion p {
+  margin: 0 0 8px;
+}
+.suggestion .mono {
+  font-size: 1.1em;
+  user-select: text;
+}

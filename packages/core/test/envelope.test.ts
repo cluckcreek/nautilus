@@ -7,8 +7,11 @@ import {
   EnvelopeType,
   MAX_PAYLOAD,
   openEnvelope,
+  openRecord,
+  paddedLength,
   randomBytes,
   sealEnvelope,
+  sealRecord,
   SecretKey,
 } from "../src/index.js";
 import { errorName, pad1024, sealRaw } from "./helpers.js";
@@ -34,7 +37,7 @@ describe("sealEnvelope / openEnvelope", () => {
     expect(a.subarray(2, 26).equals(b.subarray(2, 26))).toBe(false);
   });
 
-  it("pads to 1024 bytes for metadata and 64 for chunks", () => {
+  it("pads metadata and chunks alike, to 1 KiB steps and then by Padmé (spec §6.1)", () => {
     const meta = sealEnvelope({
       type: EnvelopeType.Snapshot,
       key: keys.meta,
@@ -52,7 +55,75 @@ describe("sealEnvelope / openEnvelope", () => {
       name: chunkBindingName(id),
       payload,
     });
-    expect((chunk.length - 42) % 64).toBe(0);
+    expect(chunk.length - 42).toBe(1024);
+    const big = randomBytes(1_000_000);
+    const name2 = chunkBindingName(chunkId(keys.chunkId, EnvelopeType.DataChunk, big));
+    const c2 = sealEnvelope({
+      type: EnvelopeType.DataChunk,
+      key: keys.data,
+      vaultId,
+      name: name2,
+      payload: big,
+    });
+    expect((c2.length - 42) % 16384).toBe(0); // 2^(19 - 5)
+    expect(
+      openEnvelope(c2, {
+        expectedType: EnvelopeType.DataChunk,
+        key: keys.data,
+        vaultId,
+        name: name2,
+        chunkIdKey: keys.chunkId,
+      }).equals(big),
+    ).toBe(true);
+  });
+
+  it("never pads by more than a reader accepts", () => {
+    const type = EnvelopeType.Index;
+    for (let L = 2; L < 70_000_000; L = Math.ceil(L * 1.01) + 1) {
+      for (const len of [L, 2 ** Math.round(Math.log2(L)) + 1]) {
+        const padded = paddedLength(type, len);
+        expect(padded).toBeGreaterThanOrEqual(len);
+        // Padding counts the 0x80, which `len` already includes.
+        expect(padded - len + 1).toBeLessThanOrEqual(Math.max(4096, padded / 16));
+      }
+    }
+  });
+
+  it("limits the padding it accepts to 4096 bytes or 1/16 of the plaintext", async () => {
+    const withPadding = (body: number, padding: number) =>
+      open(
+        sealRaw({
+          type: EnvelopeType.Snapshot,
+          key: keys.meta,
+          vaultId,
+          name,
+          plaintext: Buffer.concat([
+            Buffer.alloc(1 + body),
+            Buffer.from([0x80]),
+            Buffer.alloc(padding - 1),
+          ]),
+        }),
+      );
+    expect(withPadding(10, 4096).length).toBe(10);
+    expect(await errorName(() => withPadding(10, 4097))).toBe("FormatError");
+    expect(withPadding(15 * 8192 - 1, 8192).length).toBe(15 * 8192 - 1);
+    expect(await errorName(() => withPadding(15 * 8192 - 1, 8193))).toBe("FormatError");
+  });
+
+  it("stores chunks in packs without a header, and authenticates their type (spec §8.2)", async () => {
+    const payload = randomBytes(100);
+    const id = chunkBindingName(chunkId(keys.chunkId, EnvelopeType.TreePage, payload));
+    const o = { key: keys.meta, vaultId, name: id };
+    const record = sealRecord({ type: EnvelopeType.TreePage, payload, ...o });
+    expect(record.length).toBe(24 + 1024 + 16);
+    const opts = { ...o, chunkIdKey: keys.chunkId };
+    expect(openRecord(record, { expectedType: EnvelopeType.TreePage, ...opts })).toEqual(payload);
+    expect(
+      await errorName(() => openRecord(record, { expectedType: EnvelopeType.DataChunk, ...opts })),
+    ).toBe("AuthError");
+    expect(await errorName(() => sealRecord({ type: EnvelopeType.Snapshot, payload, ...o }))).toBe(
+      "FormatError",
+    );
   });
 
   it("compresses only when that helps, and never key slots", () => {
@@ -141,6 +212,8 @@ describe("sealEnvelope / openEnvelope", () => {
       ["two concatenated frames", Buffer.concat([frame, frame])],
       ["a truncated frame", frame.subarray(0, frame.length - 3)],
       ["garbage", randomBytes(64)],
+      ["a skippable frame alone", Buffer.from("502a4d180400000074657374", "hex")],
+      ["a dictionary ID field", Buffer.from("28b52ffd01500009000041", "hex")],
     ];
     it.each(cases)("%s", async (_label, body) => {
       const env = sealRaw({

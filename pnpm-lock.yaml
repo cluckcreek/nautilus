@@ -45,6 +45,9 @@ importers:
       '@aws-sdk/client-s3':
         specifier: ^3
         version: 3.1178.0
+      '@scure/bip39':
+        specifier: ^1
+        version: 1.6.0
       '@types/react':
         specifier: ^19.3.3
         version: 19.3.3
