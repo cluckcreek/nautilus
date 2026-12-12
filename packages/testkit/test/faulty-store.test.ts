@@ -2,11 +2,28 @@ import { describe, expect, it } from "vitest";
 import { ConflictError, MemoryStore, NotFoundError } from "@nautilus/core";
 import { storeContract } from "../../core/test/store.contract.js";
 import { CrashError, FaultInjector, InjectedFailure, type Fault } from "../src/index.js";
+import { IpcStore, serve } from "../src/ipc.js";
 
 // With no faults planned, a client's view is just the store.
 storeContract("FaultInjector with no faults", () =>
   new FaultInjector(new MemoryStore()).storeFor(0),
 );
+
+// The crash harness's child-side proxy, looped back through structuredClone as a process
+// channel would copy each message.
+storeContract("IpcStore over a loopback channel", () => {
+  const inner = new MemoryStore();
+  const child: IpcStore = new IpcStore((m) => {
+    if (m.type !== "op") return;
+    const req = structuredClone(m);
+    serve(inner, req).then(
+      (value) => child.receive(structuredClone({ type: "result", id: req.id, value })),
+      (e: Error) =>
+        child.receive({ type: "result", id: req.id, error: { name: e.name, message: e.message } }),
+    );
+  });
+  return child;
+});
 
 /** A store whose first operation from client 0 gets `fault`. */
 function faultOnce(fault: Fault) {
@@ -60,6 +77,18 @@ describe("FaultInjector", () => {
     );
     expect((await store.get("k")).body.toString()).toBe("012");
     await expect(store.get("missing")).rejects.toBeInstanceOf(NotFoundError);
+    const r = await store.getRange("k", { start: 2, end: 9 });
+    expect(r.body.toString()).toBe("23");
+    expect(r.size).toBe(10);
+    await expect(store.getRange("missing", { suffix: 1 })).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it("injects faults into getRange like any other read", async () => {
+    const { injector, store } = faultOnce({ kind: "fail-before" });
+    await injector.inner.putIfAbsent("k", Buffer.from("0123456789"));
+    await expect(store.getRange("k", { suffix: 3 })).rejects.toBeInstanceOf(InjectedFailure);
+    expect((await store.getRange("k", { suffix: 3 })).body.toString()).toBe("789");
+    expect(injector.faults.map((f) => [f.op, f.fault.kind])).toEqual([["getRange", "fail-before"]]);
   });
 
   it("logs every operation and every fault", async () => {

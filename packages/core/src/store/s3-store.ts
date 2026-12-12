@@ -17,11 +17,15 @@ import {
 } from "../errors.js";
 import {
   OCTET_STREAM,
+  checkByteRange,
+  suffixBounds,
+  type ByteRange,
   type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
   type PutOptions,
+  type RangeResult,
   type StoredObject,
 } from "./object-store.js";
 
@@ -56,6 +60,13 @@ function status(e: unknown): number | undefined {
   return (e as AwsError)?.$metadata?.httpStatusCode;
 }
 
+/** ", which has N bytes" from a 416's `Content-Range: bytes *\/N`, when the SDK kept it. */
+function sizeFrom416(e: unknown): string {
+  const h = (e as { $response?: { headers?: Record<string, string> } })?.$response?.headers;
+  const m = /\/(\d+)$/.exec(h?.["content-range"] ?? "");
+  return m ? `, which has ${m[1]} bytes` : "";
+}
+
 function mapError(e: unknown, key: string): never {
   const err = e as AwsError;
   const code = err?.name ?? err?.Code;
@@ -74,7 +85,10 @@ function mapError(e: unknown, key: string): never {
   throw new E(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
 }
 
-/** ObjectStore over Amazon S3 (AWS SDK v3). Single-part PUTs; multipart arrives with packs in M1. */
+/**
+ * ObjectStore over Amazon S3 (AWS SDK v3). Single-part PUTs only: packs are at most 64 MiB (§8.2),
+ * far below S3's 5 GiB single-PUT limit, and a single part keeps the plain SHA-256 checksum.
+ */
 export class S3Store implements ObjectStore {
   readonly #client: S3Client;
   readonly #bucket: string;
@@ -91,7 +105,10 @@ export class S3Store implements ObjectStore {
   async get(key: string, opts?: GetOptions): Promise<StoredObject> {
     try {
       const r = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: key }));
-      if (!r.Body || !r.ETag) throw new NautilusError(`S3 returned no body or ETag for ${key}`);
+      if (!r.Body || !r.ETag) {
+        (r.Body as Readable | undefined)?.destroy();
+        throw new NautilusError(`S3 returned no body or ETag for ${key}`);
+      }
       // HTTP holds the body to ContentLength, so checking it bounds what we read into memory.
       const max = opts?.maxBytes;
       if (max !== undefined && !(r.ContentLength !== undefined && r.ContentLength <= max)) {
@@ -101,6 +118,63 @@ export class S3Store implements ObjectStore {
       return { body: Buffer.from(await r.Body.transformToByteArray()), etag: r.ETag };
     } catch (e) {
       if (e instanceof NautilusError) throw e;
+      mapError(e, key);
+    }
+  }
+
+  async getRange(key: string, range: ByteRange): Promise<RangeResult> {
+    checkByteRange(range);
+    const header =
+      "suffix" in range ? `bytes=-${range.suffix}` : `bytes=${range.start}-${range.end - 1}`;
+    try {
+      const r = await this.#client.send(
+        new GetObjectCommand({ Bucket: this.#bucket, Key: key, Range: header }),
+      );
+      if (!r.Body || !r.ETag) {
+        (r.Body as Readable | undefined)?.destroy();
+        throw new NautilusError(`S3 returned no body or ETag for ${key}`);
+      }
+      // S3 shortens a range that runs past the end, and answers a suffix longer than the object
+      // with all of it; Content-Range gives the real size, so both are caught here. For an empty
+      // object AWS ignores the range and answers 200 with no Content-Range: the whole object.
+      let first: number, last: number, size: number;
+      const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(r.ContentRange ?? "");
+      if (m) [first, last, size] = [Number(m[1]), Number(m[2]), Number(m[3])];
+      else if (r.$metadata.httpStatusCode === 200 && r.ContentLength !== undefined)
+        [first, last, size] = [0, r.ContentLength - 1, r.ContentLength];
+      else {
+        (r.Body as Readable).destroy();
+        throw new NautilusError(`S3 returned no usable Content-Range for ${key}`);
+      }
+      const [start, end] = suffixBounds(range, size);
+      if (start < 0 || end > size) {
+        (r.Body as Readable).destroy();
+        throw new FormatError(`range ${start}-${end} lies outside ${key} (${size} bytes)`);
+      }
+      if (first !== start || last !== end - 1) {
+        (r.Body as Readable).destroy();
+        throw new NautilusError(
+          `S3 returned bytes ${first}-${last} of ${key}, not ${start}-${end - 1}`,
+        );
+      }
+      const body = Buffer.from(await r.Body.transformToByteArray());
+      if (body.length !== end - start)
+        throw new NautilusError(`S3 returned ${body.length} bytes of ${key}, not ${end - start}`);
+      return { body, size, etag: r.ETag };
+    } catch (e) {
+      if (e instanceof NautilusError) throw e;
+      // 416: the range starts at or past the end (or the object is empty).
+      if (status(e) === 416 || (e as AwsError)?.name === "InvalidRange") {
+        // Only an empty object refuses every suffix; some servers answer it with 416 (AWS with
+        // 200). A clamped suffix of an empty object is the empty object.
+        if ("suffix" in range && range.clamp) {
+          const h = await this.head(key);
+          if (h && h.size === 0) return { body: Buffer.alloc(0), size: 0, etag: h.etag };
+        }
+        throw new FormatError(`range ${header} lies outside ${key}${sizeFrom416(e)}`, {
+          cause: e,
+        });
+      }
       mapError(e, key);
     }
   }

@@ -35,9 +35,44 @@ export interface ListOptions {
   startAfter?: string;
 }
 
+/**
+ * Part of an object: bytes [start, end), or its last `suffix` bytes (how a pack's trailer is read
+ * without knowing the pack's size). With `clamp`, a suffix longer than the object gives the whole
+ * object rather than an error, so a reader can over-read a small pack's trailer in one request.
+ */
+export type ByteRange = { start: number; end: number } | { suffix: number; clamp?: boolean };
+
+export interface RangeResult {
+  /**
+   * The bytes asked for. A conforming store returns exactly those, but a reader of untrusted data
+   * still checks the length it needs: fault injection (and a broken server) can return fewer.
+   */
+  body: Buffer;
+  /** The whole object's size. */
+  size: number;
+  etag: string;
+}
+
+/** Throws RangeError for a range no caller should ask for: empty, negative or not an integer. */
+export function checkByteRange(r: ByteRange): void {
+  const ok =
+    "suffix" in r
+      ? Number.isSafeInteger(r.suffix) && r.suffix > 0
+      : Number.isSafeInteger(r.start) &&
+        Number.isSafeInteger(r.end) &&
+        0 <= r.start &&
+        r.start < r.end;
+  if (!ok) throw new RangeError(`invalid byte range ${JSON.stringify(r)}`);
+}
+
 export interface ObjectStore {
   /** Throws NotFoundError if the key doesn't exist. */
   get(key: string, opts?: GetOptions): Promise<StoredObject>;
+  /**
+   * Reads part of an object. Throws NotFoundError if the key doesn't exist, and FormatError if the
+   * range doesn't lie within the object: a reader that asks for bytes past the end was misled.
+   */
+  getRange(key: string, range: ByteRange): Promise<RangeResult>;
   /** Returns null if the key doesn't exist. */
   head(key: string): Promise<ObjectInfo | null>;
   /** Creates the object. Throws ConflictError if the key already exists. */
@@ -56,3 +91,10 @@ export interface ObjectStore {
 }
 
 export const OCTET_STREAM = "application/octet-stream";
+
+/** The [start, end) a range means in an object of `size` bytes; start < 0 or end > size is outside. */
+export function suffixBounds(r: ByteRange, size: number): [number, number] {
+  if (!("suffix" in r)) return [r.start, r.end];
+  const start = size - r.suffix;
+  return [r.clamp ? Math.max(0, start) : start, size];
+}

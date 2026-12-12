@@ -1,11 +1,13 @@
 import {
   ConflictError,
   NautilusError,
+  type ByteRange,
   type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
   type PutOptions,
+  type RangeResult,
   type StoredObject,
 } from "@nautilus/core";
 
@@ -22,7 +24,7 @@ import {
  * - `conflict-after`: the write is applied, but the client is told it lost the race. This is
  *   what an SDK retry looks like when the first attempt's response was lost: the retry's
  *   condition fails against the client's own write.
- * - `truncate-read`: a get returns a prefix of the object (a corrupted read).
+ * - `truncate-read`: a get or getRange returns a prefix of what was asked for (a corrupted read).
  * - `delay`: the operation completes after `ms`, shuffling concurrent clients.
  */
 export type FaultKind =
@@ -43,7 +45,7 @@ export interface Fault {
   keep?: number;
 }
 
-export type OpName = "get" | "head" | "putIfAbsent" | "putIfMatch" | "list" | "delete";
+export type OpName = "get" | "getRange" | "head" | "putIfAbsent" | "putIfMatch" | "list" | "delete";
 export const WRITE_OPS: readonly OpName[] = ["putIfAbsent", "putIfMatch", "delete"];
 
 export interface StoreOp {
@@ -169,6 +171,16 @@ class FaultyStore implements ObjectStore {
       "get",
       key,
       () => this.injector.inner.get(key, opts),
+      (v, keep) => ({ ...v, body: v.body.subarray(0, Math.floor(v.body.length * keep)) }),
+    );
+  }
+
+  getRange(key: string, range: ByteRange): Promise<RangeResult> {
+    return this.injector.run(
+      this.client,
+      "getRange",
+      key,
+      () => this.injector.inner.getRange(key, range),
       (v, keep) => ({ ...v, body: v.body.subarray(0, Math.floor(v.body.length * keep)) }),
     );
   }

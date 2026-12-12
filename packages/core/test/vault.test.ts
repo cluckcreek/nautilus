@@ -17,6 +17,7 @@ import {
   VAULT_JSON_KEY,
   wordsToRecoveryKey,
   type DocumentId,
+  type ByteRange,
   type GetOptions,
   type ObjectStore,
   type PutOptions,
@@ -44,6 +45,7 @@ function wrap(
 ): ObjectStore {
   return {
     get: (k, o) => inner.get(k, o),
+    getRange: (k, r) => inner.getRange(k, r),
     head: (k) => inner.head(k),
     putIfAbsent: (k, b, o) => inner.putIfAbsent(k, b, o),
     putIfMatch: (k, b, e, o) => put(() => inner.putIfMatch(k, b, e, o), k, b, e, o),
@@ -755,6 +757,7 @@ function losingResponses(inner: MemoryStore, n: number): ObjectStore & { lost: n
   const s = {
     lost: 0,
     get: (k: string, o?: GetOptions) => inner.get(k, o),
+    getRange: (k: string, r: ByteRange) => inner.getRange(k, r),
     head: (k: string) => inner.head(k),
     list: (p: string, o?: { startAfter?: string }) => inner.list(p, o),
     delete: (k: string) => inner.delete(k),
