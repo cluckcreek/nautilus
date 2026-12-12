@@ -1,5 +1,5 @@
 /**
- * Fuzz targets for every parser that reads untrusted bytes (spec §3, §5.4, §6.2, §7).
+ * Fuzz targets for every parser that reads untrusted bytes (spec §3, §5.4, §6.2, §7, §8–§11.4).
  *
  * Each target takes raw input and returns whether the parser accepted it. Rejection must be
  * one of the format's typed errors (FormatError, AuthError, UnsupportedError). Anything else is a bug: an untyped
@@ -19,6 +19,12 @@ import {
   checkArgon2Params,
   chunkBindingName,
   chunkId,
+  encodeChunkList,
+  encodeIndexFile,
+  encodeLock,
+  encodePackTrailer,
+  encodeSnapshot,
+  encodeTreePage,
   encodeVaultBody,
   EnvelopeType,
   FormatError,
@@ -26,8 +32,16 @@ import {
   fromHex,
   isChunkType,
   MAX_PAYLOAD,
+  nameBytes,
   openEnvelope,
+  packTrailerSpan,
+  parseChunkList,
+  parseIndexFile,
+  parseLock,
+  parsePackTrailer,
   parsePassphraseKdf,
+  parseSnapshot,
+  parseTreePage,
   parseVaultBody,
   recoveryKeyToWords,
   SecretKey,
@@ -246,6 +260,91 @@ export function encoding(data: Buffer): boolean {
   return !!(b || h);
 }
 
+/**
+ * A pack trailer (spec §8.2). Input: the pack's last 4 bytes and its length as a u32 (8 bytes),
+ * then the trailer payload. Accepted trailers tile the records exactly and re-encode identically.
+ */
+export function packTrailer(data: Buffer): boolean {
+  if (data.length < 8) return false;
+  const span = attempt(() => packTrailerSpan(data.readUInt32BE(4), data.subarray(0, 4)));
+  // Without a valid span, parse against the payload's own length so the parser still runs.
+  const recordsEnd = span ? span.value.recordsEnd : data.length;
+  const payload = data.subarray(8);
+  const r = attempt(() => parsePackTrailer(payload, recordsEnd));
+  if (!r) return false;
+  let next = 0;
+  for (const c of r.value.chunks) {
+    check(c.offset === next && c.length > 0, "records don't tile the pack");
+    next = c.offset + c.length;
+  }
+  check(next === recordsEnd, "records don't reach the trailer");
+  check(
+    encodePackTrailer(r.value, recordsEnd).equals(payload),
+    "accepted trailer does not re-encode identically",
+  );
+  return true;
+}
+
+/** An index file (spec §8.3): chunk-locs in increasing offset order, re-encoding identically. */
+export function indexFile(data: Buffer): boolean {
+  const r = attempt(() => parseIndexFile(data));
+  if (!r) return false;
+  for (const p of r.value.packs) {
+    let end = 0;
+    for (const c of p.chunks) {
+      check(c.offset >= end, "index chunks overlap or are out of order");
+      end = c.offset + c.length;
+    }
+  }
+  check(encodeIndexFile(r.value).equals(data), "accepted index does not re-encode identically");
+  return true;
+}
+
+/** A tree page (spec §9): names valid, sorted and unique; re-encodes identically. */
+export function treePage(data: Buffer): boolean {
+  const r = attempt(() => parseTreePage(data));
+  if (!r) return false;
+  let prev: Buffer | undefined;
+  for (const e of r.value.entries) {
+    const name = nameBytes(e.name);
+    check(!prev || Buffer.compare(prev, name) < 0, "tree names not strictly sorted");
+    check(name.length > 0 && !name.includes(0x2f) && !name.includes(0), "bad name accepted");
+    check(e.mode <= 0o7777 && e.mtime[1] < 1e9, "mode or mtime out of range");
+    if (e.kind === "file")
+      check((e.chunks === undefined) !== (e.chunkLists === undefined), "file chunk fields");
+    prev = name;
+  }
+  check(encodeTreePage(r.value).equals(data), "accepted tree page does not re-encode identically");
+  return true;
+}
+
+/** A chunk list (spec §9.1). */
+export function chunkList(data: Buffer): boolean {
+  const r = attempt(() => parseChunkList(data));
+  if (!r) return false;
+  check(r.value.chunks.length > 0, "empty chunk list accepted");
+  check(encodeChunkList(r.value).equals(data), "accepted chunk list does not re-encode");
+  return true;
+}
+
+/** A snapshot (spec §10). */
+export function snapshot(data: Buffer): boolean {
+  const r = attempt(() => parseSnapshot(data));
+  if (!r) return false;
+  check(r.value.roots.length > 0, "snapshot without roots accepted");
+  check(encodeSnapshot(r.value).equals(data), "accepted snapshot does not re-encode identically");
+  return true;
+}
+
+/** A lock (spec §11.4). */
+export function lock(data: Buffer): boolean {
+  const r = attempt(() => parseLock(data));
+  if (!r) return false;
+  check(["shared", "exclusive"].includes(r.value.kind), "lock kind");
+  check(encodeLock(r.value).equals(data), "accepted lock does not re-encode identically");
+  return true;
+}
+
 export const targets = {
   envelope,
   envelopePlaintext,
@@ -254,6 +353,12 @@ export const targets = {
   vaultJson,
   recoveryWords,
   encoding,
+  packTrailer,
+  indexFile,
+  treePage,
+  chunkList,
+  snapshot,
+  lock,
 } as const satisfies Record<string, (data: Buffer) => boolean>;
 
 export type TargetName = keyof typeof targets;
