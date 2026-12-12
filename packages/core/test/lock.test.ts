@@ -401,7 +401,8 @@ describe("locks (spec §11.4)", () => {
             };
           },
         });
-      const opts = { attempts: 20, backoffMs: 1, maxBackoffMs: 4 };
+      // Backoff longer than a round trip, as in use: tighter, two acquirers can keep colliding.
+      const opts = { attempts: 12, backoffMs: 2, maxBackoffMs: 40 };
       const mk = () =>
         device(wrap(store), clock, {
           random: Math.random,
@@ -418,5 +419,5 @@ describe("locks (spec §11.4)", () => {
       expect(await lockKeys(store)).toEqual(held.map((h) => h.key));
       for (const h of held) await h.release();
     }
-  }, 30_000);
+  }, 60_000);
 });
