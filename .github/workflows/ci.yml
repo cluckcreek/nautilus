@@ -39,6 +39,8 @@ jobs:
         run: sh tools/ci/s3-emulator.sh
       - name: Unit, property, contract and crash tests
         run: pnpm test
+      - name: Chunker throughput (informational; target 150 MiB/s)
+        run: pnpm -s --filter @nautilus/core bench:chunker | tee -a "$GITHUB_STEP_SUMMARY"
 
   fuzz:
     name: Fuzz (60 s per target)
