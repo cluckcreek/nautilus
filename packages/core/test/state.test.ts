@@ -325,6 +325,7 @@ describe("rebuildState", () => {
     // The network fails while listing snapshots.
     const failing: ObjectStore = {
       get: (k, o) => store.get(k, o),
+      getRange: (k, r) => store.getRange(k, r),
       head: (k) => store.head(k),
       putIfAbsent: (k, b, o) => store.putIfAbsent(k, b, o),
       putIfMatch: (k, b, e, o) => store.putIfMatch(k, b, e, o),
