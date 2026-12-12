@@ -40,7 +40,14 @@ export {
 export { recoveryKeyToWords, wordsToRecoveryKey } from "./crypto/recovery.js";
 export { generateDeviceKeyPair, devicePublicKey, type DeviceKeyPair } from "./crypto/device.js";
 
-export { cborDecode, cborEncode, decodeBody, MAX_CBOR_DEPTH, type CborMap } from "./format/cbor.js";
+export {
+  cborDecode,
+  cborEncode,
+  decodeBody,
+  MAX_CBOR_DEPTH,
+  type CborMap,
+  type Unversioned,
+} from "./format/cbor.js";
 export { fromB64u, toB64u, fromHex, toHex } from "./format/encoding.js";
 export {
   EnvelopeType,
@@ -77,6 +84,56 @@ export {
   type SlotRecord,
   type VaultBody,
 } from "./format/vault-body.js";
+
+export {
+  encodePackTrailer,
+  packTrailerSpan,
+  parseChunkLoc,
+  parsePackTrailer,
+  splitPack,
+  MAX_PACK_BYTES,
+  MIN_RECORD,
+  TRAILER_LEN_BYTES,
+  type ChunkLoc,
+  type ChunkType,
+  type PackTrailer,
+} from "./format/pack.js";
+export {
+  encodeIndexFile,
+  liveIndexNames,
+  parseIndexFile,
+  type IndexFile,
+  type IndexPack,
+} from "./format/index-file.js";
+export {
+  checkTreeEntry,
+  encodeChunkList,
+  encodeTreePage,
+  fileChunkIds,
+  isValidName,
+  nameBytes,
+  parseChunkList,
+  parseTreePage,
+  readDirectory,
+  CHUNK_LIST_SIZE,
+  CHUNK_LIST_THRESHOLD,
+  MAX_MODE,
+  type ChunkList,
+  type Directory,
+  type EntryKind,
+  type LoadTreeChunk,
+  type Timespec,
+  type TreeEntry,
+  type TreePage,
+} from "./format/tree.js";
+export {
+  encodeSnapshot,
+  parseSnapshot,
+  type Snapshot,
+  type SnapshotRoot,
+  type SnapshotStats,
+} from "./format/snapshot.js";
+export { encodeLock, parseLock, type Lock, type LockKind } from "./format/lock.js";
 
 export {
   createVault,

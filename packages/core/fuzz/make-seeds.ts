@@ -11,6 +11,12 @@ import { compress } from "zstd-napi";
 import {
   cborEncode,
   chunkId,
+  encodeChunkList,
+  encodeIndexFile,
+  encodeLock,
+  encodePackTrailer,
+  encodeSnapshot,
+  encodeTreePage,
   emptyVaultBody,
   encodeVaultBody,
   EnvelopeType,
@@ -18,6 +24,7 @@ import {
   recoveryKeyToWords,
   SecretKey,
   toB64u,
+  type EntryKind,
   type VaultBody,
 } from "@nautilus/core";
 import {
@@ -42,6 +49,12 @@ const seeds: Record<TargetName, Record<string, Uint8Array>> = {
   vaultJson: {},
   recoveryWords: {},
   encoding: {},
+  packTrailer: {},
+  indexFile: {},
+  treePage: {},
+  chunkList: {},
+  snapshot: {},
+  lock: {},
 };
 
 /** Writer framing (spec §6.1): flags, body, 0x80, zeros to the padded length. */
@@ -165,6 +178,102 @@ seeds.encoding["b64u-16"] = Buffer.from(toB64u(Buffer.alloc(16, 0xfb)));
 seeds.encoding["b64u-1"] = Buffer.from("_w");
 seeds.encoding["hex-32"] = Buffer.from("00ff".repeat(16));
 seeds.encoding.empty = Buffer.alloc(0);
+
+// Packs, indexes, trees, snapshots and locks (spec §8–§11.4).
+const id32 = (b: number) => Buffer.alloc(32, b);
+const locs = [
+  { id: id32(1), type: EnvelopeType.DataChunk, offset: 0, length: 1024 },
+  { id: id32(2), type: EnvelopeType.TreePage, offset: 1024, length: 2048 },
+  { id: id32(3), type: EnvelopeType.ChunkList, offset: 3072, length: 1024 },
+] as const;
+const trailerSeed = (from: readonly (typeof locs)[number][], extra = {}) => {
+  let recordsEnd = 0;
+  const chunks = from.map((c) => {
+    const at = recordsEnd;
+    recordsEnd += c.length;
+    return { ...c, offset: at };
+  });
+  const payload = encodePackTrailer({ ...extra, chunks }, recordsEnd);
+  // trailerLen and pack length as packTrailerSpan sees them: a 200-byte trailer envelope.
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(200, 0);
+  head.writeUInt32BE(recordsEnd + 200 + 4, 4);
+  return Buffer.concat([head, payload]);
+};
+seeds.packTrailer.one = trailerSeed(locs.slice(0, 1));
+seeds.packTrailer.three = trailerSeed(locs);
+seeds.packTrailer["unknown-key"] = trailerSeed(locs.slice(1), { later: [1, "x"] });
+
+const pk = vector("pack.json");
+seeds.indexFile.vector = Buffer.from(pk.index.payload, "hex");
+seeds.indexFile.empty = encodeIndexFile({ packs: [] });
+seeds.indexFile["gaps-and-supersedes"] = encodeIndexFile({
+  packs: [
+    { pack: id32(9), chunks: [locs[0], locs[2]] },
+    { pack: id32(8), chunks: [locs[1]], note: "x" },
+  ],
+  supersedes: [id32(7), id32(6)],
+});
+
+const mtime: [number, number] = [1_700_000_000, 999_999_999];
+const entry = (name: string | Buffer, kind: EntryKind, more: object) => ({
+  name,
+  kind,
+  id: Buffer.alloc(16, 0x1d),
+  mode: 0o644,
+  mtime,
+  ...more,
+});
+seeds.treePage.vector = Buffer.from(pk.treePayload, "hex");
+seeds.treePage.empty = encodeTreePage({ entries: [] });
+seeds.treePage.kinds = encodeTreePage({
+  entries: [
+    entry("a", "file", { size: 0, chunks: [] }),
+    entry("b", "dir", { tree: [id32(4)] }),
+    entry("c", "symlink", { target: "../x" }),
+    entry(Buffer.from([0xff, 0xfe]), "file", { size: 5, chunkLists: [id32(5)], extra: true }),
+  ],
+});
+seeds.treePage["mode-and-negative-time"] = encodeTreePage({
+  entries: [entry("z", "file", { mode: 0o7777, mtime: [-1, 0], size: 1, chunks: [id32(1)] })],
+});
+
+seeds.chunkList.one = encodeChunkList({ chunks: [id32(1)] });
+seeds.chunkList.many = encodeChunkList({ chunks: Array.from({ length: 40 }, (_, i) => id32(i)) });
+
+seeds.snapshot.vector = Buffer.from(pk.snapshot.payload, "hex");
+seeds.snapshot.minimal = encodeSnapshot({
+  time: 0,
+  device: Buffer.alloc(16, 2),
+  roots: [{ path: "/", tree: [id32(1)] }],
+});
+seeds.snapshot.full = encodeSnapshot({
+  time: 1_700_000_000_000,
+  device: Buffer.alloc(16, 2),
+  roots: [
+    { path: Buffer.from([0x2f, 0xff]), tree: [id32(1), id32(2)] },
+    { path: "/home", tree: [id32(3)], later: 1 },
+  ],
+  parent: id32(9),
+  tags: ["daily", ""],
+  stats: { files: 3, bytes: 1000, newBytes: 10 },
+});
+
+seeds.lock.shared = encodeLock({
+  device: Buffer.alloc(16, 3),
+  kind: "shared",
+  purpose: "backup",
+  time: 1_700_000_000_000,
+  expires: 1_700_001_800_000,
+});
+seeds.lock.exclusive = encodeLock({
+  device: Buffer.alloc(16, 4),
+  kind: "exclusive",
+  purpose: "prune",
+  time: 1,
+  expires: 2,
+  host: "later key",
+});
 
 let n = 0;
 for (const [target, files] of Object.entries(seeds)) {

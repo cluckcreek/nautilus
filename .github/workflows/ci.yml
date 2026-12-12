@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # Ticket branches too: they are merged with git, not through pull requests.
+    branches: [main, "m1-*"]
   pull_request:
   workflow_dispatch:
 

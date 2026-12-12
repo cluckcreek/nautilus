@@ -20,7 +20,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [envelope, envelopePlaintext, cbor, vaultBody, vaultJson, recoveryWords, encoding]
+        target:
+          - envelope
+          - envelopePlaintext
+          - cbor
+          - vaultBody
+          - vaultJson
+          - recoveryWords
+          - encoding
+          - packTrailer
+          - indexFile
+          - treePage
+          - chunkList
+          - snapshot
+          - lock
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup

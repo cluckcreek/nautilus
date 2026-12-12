@@ -125,3 +125,18 @@ export function array(m: CborMap, key: string): unknown[] {
   if (!Array.isArray(v)) throw new FormatError(`${key}: expected an array`);
   return v;
 }
+
+/**
+ * A body as a writer passes it to an encoder: its known fields and any others, without `v`.
+ * An optional field may be set to `undefined`, which the encoders leave out.
+ */
+export type Unversioned<T> = {
+  [K in keyof T as string extends K ? never : K extends "v" ? never : K]: object extends Pick<T, K>
+    ? T[K] | undefined
+    : T[K];
+} & CborMap;
+
+/** A shallow copy without the keys whose value is `undefined`: optional fields left unset. */
+export function withoutUndefined<T extends object>(x: T): T {
+  return Object.fromEntries(Object.entries(x).filter(([, v]) => v !== undefined)) as T;
+}
