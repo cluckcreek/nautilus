@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                                                                                                                                                                                                                      |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`.                                                                                                                                                                                      |
-| Reviewer(s)                | Reviews 1–4: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                                |
-| Review dates               | Review 1: 2026-12-11. Reviews 2–4: 2026-12-12                                                                                                                                                                                                                                                                                                                              |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**; both new findings (37, 38) were addressed the same day. Not signed off. |
+| Field                      | Value                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`, Review 5 commit `9f35385`.                                                                                                                                                                                                                                |
+| Reviewer(s)                | Reviews 1–5: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                                                                                                     |
+| Review dates               | Review 1: 2026-12-11. Reviews 2–5: 2026-12-12                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**; both new findings (37, 38) were addressed the same day. Review 5: **no new findings**. Not signed off: v1 still needs an independent review. |
 
 ## Scope given to reviewers
 
@@ -45,7 +45,7 @@ specification gap. **Info** needs no change, but the authors should be aware of 
 | 13  | `core` memory hygiene       | Minor key- and secret-handling nits                                                                                        | Info     | Fixed, or documented where inherent                                                       |
 
 The sections after "Resolutions (2026-12-12)", up to "Review 2", are Review 1 as written, and describe the spec
-and code before these changes. "Review 2" checks the changes and adds findings 14 to 27, "Review 3" adds 28 to 36, and "Review 4" at the end adds 37 and 38.
+and code before these changes. "Review 2" checks the changes and adds findings 14 to 27, "Review 3" adds 28 to 36, and "Review 4" adds 37 and 38. "Review 5" at the end found nothing new.
 
 ### Resolutions (2026-12-12)
 
@@ -1012,3 +1012,32 @@ lock.
   The size limit is checked against `Content-Length` before the body is read.
 - **Fixes 28–36.** Each test fails with its fix taken out (checked for 28), and the vectors pass in
   all three readers.
+
+## Review 5 (2026-12-12)
+
+Fifth pass, by Claude Opus 5.5, which did Reviews 1–4 and wrote their fixes. It is not an
+independent review, and not the sign-off the M0 gate asks for. It read the changes since Review 4
+(commit `9f35385`) and the parts of the desktop app no pass had looked at closely: the secret store
+and the preload bridge.
+
+**Outcome: no new findings.** Every finding from 1 to 38 is resolved. That is as far as a reviewer
+that wrote the fixes can take this record. **v1 still needs the independent review the M0 gate asks
+for** before it is frozen, and all the resolutions above are part of what that review should check.
+
+### Checked in Review 5 and found sound
+
+- **Anchors in the app.** Saved one at a time and only for their own bucket. They never move to a
+  lower revision, except to the document the user accepted, and a new vault replaces the anchor of
+  one that disappeared only once the user has been warned. The old vault's replies can't overwrite
+  it.
+- **Secret store and preload.** Secrets are encrypted by the OS keychain and written with mode
+  `0600` through a temporary file. Linux's hard-coded `basic_text` key is refused. The page reaches
+  only `window.nautilus`, whose arguments main validates.
+- **Readers agree.** On randomly mutated input, core and the independent verifier gave the same
+  verdict for all 100 000 `vault.json` documents (26 450 accepted) and all 300 000 CBOR items. The
+  mutations aimed at the rules changed in this round: plain integers, key length, `__proto__`,
+  unpaired surrogates, nesting at 30–33 levels and repeated keys.
+
+**Runs at `9f35385`.** `pnpm test` 414 passed, 19 skipped (S3 tests against SeaweedFS), desktop e2e
+25 passed, crash harness 9 scenarios × 100 seeds without violations, fuzzers 7 × 20 s without
+findings, `vectors:verify` 309/309, `vectors:crosscheck` 321/321.
