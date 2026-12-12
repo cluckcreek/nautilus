@@ -183,3 +183,19 @@ export {
   type SecretName,
   type SecretStore,
 } from "./secrets/secret-store.js";
+
+export {
+  acquireLock,
+  conflicts,
+  HeldLock,
+  listLocks,
+  LOCK_CLOCK_SLACK_MS,
+  LOCK_REFRESH_MS,
+  LOCK_TTL_MS,
+  LOCK_VERIFY_MARGIN_MS,
+  LockedError,
+  LockLostError,
+  type AcquireOptions,
+  type LockHolder,
+  type LockOptions,
+} from "./lock/lock.js";
