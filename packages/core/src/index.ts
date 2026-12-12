@@ -25,6 +25,7 @@ export {
   type Subkeys,
 } from "./crypto/hkdf.js";
 export { chunkId, blake2b256, gearTable } from "./crypto/hash.js";
+export { Chunker, MAX_CHUNK, MIN_CHUNK, NORMAL_CHUNK } from "./chunk/chunker.js";
 export {
   argon2id,
   calibrateArgon2,
