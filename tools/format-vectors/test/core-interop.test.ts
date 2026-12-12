@@ -1,6 +1,7 @@
 /**
  * The reverse of the vector check: the independent verifier (src/verify.ts) must read what
- * @nautilus/core writes. Core is used only as the writer here; every read goes through verify.ts.
+ * @nautilus/core writes. Core is used only as the writer here; every read goes through the
+ * independent reader in @nautilus/restore-cli.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -24,7 +25,7 @@ import {
   openVaultBody,
   parseVaultJson,
   unlock,
-} from "../src/verify.js";
+} from "@nautilus/restore-cli/reader";
 
 describe("verifier reads core's output", () => {
   it("unlocks a core-created vault with the passphrase and the recovery words", async () => {

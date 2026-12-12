@@ -14,6 +14,8 @@ package-lock.json
 
 # Fuzzing working corpus and crashers (packages/core/fuzz/run.ts).
 packages/core/fuzz/.work/
+# libFuzzer writes one log per worker when run with --jobs.
+packages/core/fuzz/fuzz-*.log
 
 # Desktop app build output and e2e screenshots
 apps/desktop/out/

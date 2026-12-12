@@ -24,4 +24,22 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    files: ["packages/restore-cli/src/**/*.ts"],
+    rules: {
+      // The independent reader exists to check core: sharing core's code would defeat it.
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              // testkit and the app depend on core, so every workspace package is out.
+              group: ["@nautilus/*", "**/core/src/**", "**/core/dist/**", "**/packages/core/**"],
+              message: "The independent reader is written from docs/format/v1.md, not from core.",
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

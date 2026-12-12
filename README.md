@@ -64,7 +64,7 @@ with the format spec frozen for an external review. Backup and restore come next
 
 ## Development
 
-Requires Node 22.13 or newer and pnpm 9 (`corepack enable`, or `corepack pnpm …`).
+Requires Node 22.15 or newer (built-in SQLite for the state database, built-in zstd for the independent reader) and pnpm 9 (`corepack enable`, or `corepack pnpm …`).
 
 ```sh
 pnpm install
