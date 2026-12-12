@@ -56,6 +56,7 @@ with the format spec frozen for an external review. Backup and restore come next
 | `docs/format/test-vectors/` | Machine-readable vectors for every construction in the spec            |
 | `packages/core`             | `@nautilus/core`, the storage engine (plain Node, no Electron)         |
 | `packages/testkit`          | Fault-injecting store and crash-injection harness                      |
+| `packages/restore-cli`      | `nautilus-restore`: restores a vault without the app, from the spec    |
 | `apps/desktop`              | The Electron app (see its README)                                      |
 | `tools/format-vectors`      | Generates the test vectors and verifies them, using libsodium directly |
 | `infra/cloudformation`      | The CloudFormation template users deploy, and its tests                |
@@ -115,6 +116,26 @@ pnpm crash --seed 42 --scenario concurrent-writers   # replay one failing seed
 
 Without `--from`, seeds start at a random value, which is printed. `pnpm test` runs a fixed
 set of seeds (`NAUTILUS_CRASH_SEEDS`, `NAUTILUS_CRASH_PROCESS_SEEDS`).
+
+### Restoring without the app
+
+`packages/restore-cli` is an independent reader written from the spec alone; it shares no code
+with core. It only reads (GET and LIST), checks every chunk, and never writes outside the folder
+it restores into. Credentials come from the usual AWS chain (environment, profile, SSO); the
+passphrase is asked for without echo, or `--recovery` asks for the recovery words.
+
+```sh
+pnpm restore snapshots --bucket my-vault --region eu-west-1
+pnpm restore ls latest /home/me/Documents --bucket my-vault --region eu-west-1
+pnpm restore restore latest --to ./restored --bucket my-vault --region eu-west-1
+```
+
+Restore into a folder only you can write to: the checks against symlinks swapped in during a
+restore can't be complete in Node. Ctrl-C removes the file being written; what was restored
+stays.
+
+It exits 0 when everything was restored and verified, 1 when some files weren't (they're
+listed), and 2 for a usage error or a vault it can't open.
 
 ## License
 

@@ -13,7 +13,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -b"
+    "build": "tsc -b",
+    "restore": "tsx --conditions=source src/cli/main.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3",
@@ -28,5 +29,8 @@
   },
   "engines": {
     "node": ">=22.15"
+  },
+  "bin": {
+    "nautilus-restore": "./dist/cli/main.js"
   }
 }
