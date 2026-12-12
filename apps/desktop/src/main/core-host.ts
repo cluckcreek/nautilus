@@ -34,6 +34,8 @@ export class CoreHost {
     readonly entry: string,
     /** Saves the anchor that came with a reply. It runs before the caller gets the reply. */
     readonly saveAnchor: (a: VaultAnchor, bucket: string) => Promise<void>,
+    /** Command-line arguments for the core process. */
+    readonly args: readonly string[] = [],
   ) {}
 
   async #receive(m: CoreResponse): Promise<void> {
@@ -50,7 +52,7 @@ export class CoreHost {
 
   #start(): UtilityProcess {
     if (this.#child) return this.#child;
-    const child = utilityProcess.fork(this.entry, [], { serviceName: "Nautilus core" });
+    const child = utilityProcess.fork(this.entry, [...this.args], { serviceName: "Nautilus core" });
     child.on("message", (m: CoreResponse) => void this.#receive(m));
     child.on("exit", (code) => {
       this.#child = null;

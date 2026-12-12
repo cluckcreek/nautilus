@@ -10,13 +10,16 @@ import {
   createVault,
   openVault,
   randomBytes,
+  rebuildState,
   RollbackError,
   S3Store,
+  StateDb,
   VAULT_JSON_KEY,
   type PendingRecoveryKey,
   type UnlockedVault,
   type VaultAnchor,
 } from "@nautilus/core";
+import { join } from "node:path";
 import type { VaultInfo } from "../shared/api.js";
 import type {
   CoreCalls,
@@ -28,6 +31,13 @@ import type {
   Known,
   StorageConfig,
 } from "../shared/core-protocol.js";
+
+/** Where state databases live: one per vault, `<vault id hex>.db`. Main passes it on the command line. */
+const stateDir = process.argv
+  .find((a) => a.startsWith("--state-dir="))
+  ?.slice("--state-dir=".length);
+/** The open vault's state database. It holds no keys, but closes with the vault. */
+let state: StateDb | null = null;
 
 let store: S3Store | null = null;
 let vault: UnlockedVault | null = null;
@@ -72,7 +82,39 @@ function noteAnchor(): void {
   if (vault) anchor = vault.anchor;
 }
 
+/**
+ * Opens the vault's state database, if it can. Until it has been refilled from the bucket once, that
+ * runs in the background; meanwhile a run just finds less in its cache.
+ */
+function openState(v: UnlockedVault): void {
+  state?.close();
+  state = null;
+  if (!stateDir) return;
+  let opened: ReturnType<typeof StateDb.open>;
+  try {
+    opened = StateDb.open(join(stateDir, `${v.vaultId.toString("hex")}.db`), {
+      vaultId: v.vaultId,
+    });
+  } catch (e) {
+    // Never in the way of unlocking: backups report it when they need the database.
+    console.warn(`opening the state database failed: ${(e as Error).message}`);
+    return;
+  }
+  state = opened.db;
+  if (typeof opened.status === "object")
+    console.warn(`state database replaced: ${opened.status.replaced}`);
+  // Until a rebuild finishes (it may have been cut short by a lock, a quit or the network), run it.
+  if (!state.rebuilt) {
+    const db = state;
+    rebuildState(db, { store: v.store, vaultId: v.vaultId, metaKey: v.keys.meta }).catch((e) => {
+      if (db.isOpen) console.warn(`rebuilding the state database failed: ${(e as Error).message}`);
+    });
+  }
+}
+
 function lock(): void {
+  state?.close();
+  state = null;
   noteAnchor();
   pending?.discard();
   pending = null;
@@ -113,6 +155,7 @@ async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   vault = v;
   try {
     await register(v, d);
+    openState(v);
   } catch (e) {
     lock(); // the user is told it failed, so don't leave it open
     throw e;
@@ -163,6 +206,7 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
     // The vault exists now, so the user must get to see the words whatever happens. If this fails,
     // the next unlock registers the device.
     await register(v, device).catch(() => {});
+    openState(v);
     return { recoveryWords };
   },
 

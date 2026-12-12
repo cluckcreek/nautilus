@@ -4,7 +4,7 @@
  * isolated. Needs a display, a Secret Service keyring and an S3 emulator, so it runs in a
  * container: `pnpm --filter @nautilus/desktop test:e2e` (test/e2e.sh). Skipped otherwise.
  */
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -213,6 +213,12 @@ describe.runIf(enabled)("desktop app", () => {
     expect(await page.locator(".facts").textContent()).toContain("Confirmed");
     expect(await page.locator(".facts").textContent()).toContain("(this computer)");
     expect(await page.locator(".banner").count()).toBe(0);
+    // The core process opened this vault's state database (node:sqlite), private to the user.
+    const stateFiles = readdirSync(join(userData, "state")).filter((f) =>
+      /^[0-9a-f]{32}\.db$/.test(f),
+    );
+    expect(stateFiles).toHaveLength(1);
+    expect(statSync(join(userData, "state", stateFiles[0]!)).mode & 0o777).toBe(0o600);
 
     // The AWS key is stored encrypted by the keychain, never in the clear.
     const secretFiles = readdirSync(join(userData, "secrets"));

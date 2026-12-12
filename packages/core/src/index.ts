@@ -137,6 +137,19 @@ export {
 export { encodeLock, parseLock, type Lock, type LockKind } from "./format/lock.js";
 
 export {
+  StateDb,
+  STATE_SCHEMA_VERSION,
+  type BackupRoot,
+  type FileState,
+  type KnownChunk,
+  type OpenedState,
+  type OpenStateOptions,
+  type PackRecord,
+  type SnapshotRecord,
+} from "./state/state-db.js";
+export { rebuildState, type RebuildReport, type RebuildSource } from "./state/rebuild.js";
+
+export {
   createVault,
   openVault,
   LockedVault,
