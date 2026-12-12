@@ -207,7 +207,13 @@ export function Unreachable({
 
 // ---- create vault ----
 
-export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppState) => void }) {
+export function CreateVault({
+  vanished,
+  onCreated,
+}: {
+  vanished: boolean;
+  onCreated: (words: string, s: AppState) => void;
+}) {
   const [pass, setPass] = useState("");
   const [again, setAgain] = useState("");
   const [understood, setUnderstood] = useState(false);
@@ -233,6 +239,16 @@ export function CreateVault({ onCreated }: { onCreated: (words: string, s: AppSt
       title="Create your vault"
       lead="Your passphrase encrypts everything before it leaves this computer. Nobody, including AWS and the Nautilus project, can reset it."
     >
+      {vanished && (
+        <div className="banner" role="alert">
+          <p>
+            <b>The vault this computer opened before is no longer there.</b> Someone deleted its
+            vault file from the bucket, though the backups themselves may still be there. If you
+            didn't expect this, don't create a new vault here: restore the file from a copy of the
+            bucket, or contact whoever manages your AWS account.
+          </p>
+        </div>
+      )}
       <form onSubmit={submit} className="form">
         <div className="suggestion">
           <p>

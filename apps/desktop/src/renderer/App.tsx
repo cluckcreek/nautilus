@@ -78,6 +78,7 @@ export function App() {
     case "create":
       return (
         <CreateVault
+          vanished={state.vanished}
           onCreated={(w, s) => {
             setState(s);
             setWords({ words: w, replacing: false });

@@ -67,7 +67,8 @@ export type AppState =
   | { stage: "connect" }
   /** Connected, but the bucket couldn't be reached right now. */
   | { stage: "unreachable"; bucket: string; region: string; message: string }
-  | { stage: "create"; bucket: string; region: string }
+  /** `vanished`: this computer had opened a vault in this bucket, and its vault.json is gone. */
+  | { stage: "create"; bucket: string; region: string; vanished: boolean }
   | { stage: "unlock"; bucket: string; region: string }
   | { stage: "unlocked"; bucket: string; region: string; vault: VaultInfo };
 

@@ -187,7 +187,9 @@ function remember(anchor: VaultAnchor, bucket: string): Promise<void> {
     if (c.storage?.bucket !== bucket) return;
     const isAccepted =
       accepted?.vaultId === anchor.vaultId && accepted.bodyHash === anchor.bodyHash;
-    if (seen && !isAccepted) {
+    // A vault the user just created in place of one that disappeared.
+    const isCreated = replacing !== undefined && anchor.vaultId !== replacing;
+    if (seen && !isAccepted && !isCreated) {
       if (seen.vaultId === anchor.vaultId && anchor.rev <= seen.rev) return;
       // Another vault only replaces the anchor once the user accepted it, which the check above
       // allowed. Core refuses it otherwise, so it can't get here.
@@ -203,6 +205,8 @@ function remember(anchor: VaultAnchor, bucket: string): Promise<void> {
 /** The vault.json the last unlock refused as rolled back or foreign, and the one the user accepted. */
 let refused: DocumentId | undefined;
 let accepted: DocumentId | undefined;
+/** While a vault is being created: the vault ID of the one this device remembers, if any. */
+let replacing: string | undefined;
 
 /** Runs an unlock with what this device knows, keeping track of a refused document. */
 async function unlock(run: (known: Known) => Promise<void>): Promise<AppState> {
@@ -229,7 +233,8 @@ async function state(): Promise<AppState> {
   const vault = await core.call("status");
   if (vault) return { stage: "unlocked", bucket, region, vault };
   try {
-    return { stage: (await core.call("hasVault")) ? "unlock" : "create", bucket, region };
+    if (await core.call("hasVault")) return { stage: "unlock", bucket, region };
+    return { stage: "create", bucket, region, vanished: c.storage.seen !== undefined };
   } catch (e) {
     return { stage: "unreachable", bucket, region, message: (e as Error).message };
   }
@@ -284,8 +289,14 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   },
 
   async createVault(passphrase) {
-    const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
-    return { recoveryWords: r.recoveryWords, state: await state() };
+    // The user was warned if this replaces a vault this computer knew (state's `vanished`).
+    replacing = (await config.load()).storage?.seen?.vaultId ?? "";
+    try {
+      const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
+      return { recoveryWords: r.recoveryWords, state: await state() };
+    } finally {
+      replacing = undefined;
+    }
   },
 
   async confirmRecovery(words) {

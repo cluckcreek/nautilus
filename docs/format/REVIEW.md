@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                                                                                                                                                                                                       |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`.                                                                                                                                                                       |
-| Reviewer(s)                | Reviews 1–4: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                 |
-| Review dates               | Review 1: 2026-12-11. Reviews 2–4: 2026-12-12                                                                                                                                                                                                                                                                                                               |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**, with 2 new findings (37, 38), both open. Not signed off. |
+| Field                      | Value                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`.                                                                                                                                                                                      |
+| Reviewer(s)                | Reviews 1–4: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                                |
+| Review dates               | Review 1: 2026-12-11. Reviews 2–4: 2026-12-12                                                                                                                                                                                                                                                                                                                              |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**; both new findings (37, 38) were addressed the same day. Not signed off. |
 
 ## Scope given to reviewers
 
@@ -971,10 +971,17 @@ finding is wording.
 
 ### New findings
 
-| #   | Section           | Finding                                                                               | Severity | Format | Resolution |
-| --- | ----------------- | ------------------------------------------------------------------------------------- | -------- | ------ | ---------- |
-| 37  | §7.5; desktop app | A new vault made where a known one disappeared is never trusted, and nobody is warned | Low      | No     | Open       |
-| 38  | §8.3              | The rule on checking packs names the wrong moment for the listing                     | Low      | No     | Open       |
+| #   | Section           | Finding                                                                               | Severity | Format | Resolution   |
+| --- | ----------------- | ------------------------------------------------------------------------------------- | -------- | ------ | ------------ |
+| 37  | §7.5; desktop app | A new vault made where a known one disappeared is never trusted, and nobody is warned | Low      | No     | Fixed        |
+| 38  | §8.3              | The rule on checking packs names the wrong moment for the listing                     | Low      | No     | Fixed (§8.3) |
+
+### Resolutions of Review 4 (2026-12-12)
+
+37. The create screen warns when this computer remembers a vault in the bucket. Creating one anyway
+    lets the new vault's anchor replace the old one, but never the old vault's, whose replies may
+    still be arriving. The end-to-end test above now passes.
+38. §8.3 says the listing is made after the run takes its lock.
 
 ### 37. A vault that disappears (Low)
 

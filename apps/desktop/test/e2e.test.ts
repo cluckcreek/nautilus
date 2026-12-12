@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CreateBucketCommand,
+  DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
   S3Client,
@@ -296,6 +297,25 @@ describe.runIf(enabled)("desktop app", () => {
     await page.getByRole("button", { name: "I restored this copy myself" }).click();
     await expect.poll(() => page.getByRole("alert").count()).toBe(0);
     await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await unlocked(page);
+  });
+
+  it("warns when the vault it knew is gone, and trusts a new one made in its place", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    const { page } = await launch(userData);
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: "vault.json" }));
+
+    await page.reload();
+    await expect.poll(() => page.getByRole("alert").textContent()).toContain("no longer there");
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    await page.getByRole("button", { name: "Lock" }).click();
+    await unlock(page, "passphrase", PASS);
     await unlocked(page);
   });
 
