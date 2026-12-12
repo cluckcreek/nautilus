@@ -35,6 +35,8 @@ let deviceId: string | null = null;
 let pending: PendingRecoveryKey | null = null;
 /** The anchor of the last vault opened in this bucket. It outlives the open vault. */
 let anchor: VaultAnchor | null = null;
+/** The bucket `store`, `vault` and `anchor` belong to. */
+let bucket: string | null = null;
 
 const storeFor = (c: StorageConfig) =>
   new S3Store({
@@ -89,7 +91,22 @@ async function register(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   });
 }
 
-const open = (known: Known) => openVault(needStore(), known);
+/**
+ * Unlocks the vault in the current bucket. Calls run concurrently, so if the user switches buckets
+ * meanwhile, the vault is locked again rather than installed for the wrong bucket.
+ */
+async function unlockWith(
+  known: Known,
+  how: (v: Awaited<ReturnType<typeof openVault>>) => Promise<UnlockedVault>,
+): Promise<UnlockedVault> {
+  const s = needStore();
+  const v = await how(await openVault(s, known));
+  if (s !== store) {
+    v.lock();
+    throw new Error("the bucket changed while the vault was being unlocked");
+  }
+  return v;
+}
 
 async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   lock();
@@ -107,6 +124,7 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
     lock();
     anchor = null;
     store = c ? storeFor(c) : null;
+    bucket = c ? c.bucket : null;
   },
 
   async probe(c) {
@@ -134,7 +152,12 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
 
   async create(passphrase, device, fastKdf) {
     const kdf = fastKdf ? ARGON2_TEST_PARAMS : await calibrateArgon2();
-    const { vault: v, recoveryWords } = await createVault({ store: needStore(), passphrase, kdf });
+    const s = needStore();
+    const { vault: v, recoveryWords } = await createVault({ store: s, passphrase, kdf });
+    if (s !== store) {
+      v.lock();
+      throw new Error("the bucket changed while the vault was being created");
+    }
     lock();
     vault = v;
     // The vault exists now, so the user must get to see the words whatever happens. If this fails,
@@ -148,11 +171,11 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
   },
 
   async unlockWithPassphrase(passphrase, device, known) {
-    await unlocked(await (await open(known)).unlockWithPassphrase(passphrase), device);
+    await unlocked(await unlockWith(known, (l) => l.unlockWithPassphrase(passphrase)), device);
   },
 
   async unlockWithRecoveryWords(words, device, known) {
-    await unlocked(await (await open(known)).unlockWithRecoveryWords(words), device);
+    await unlocked(await unlockWith(known, (l) => l.unlockWithRecoveryWords(words)), device);
   },
 
   async newRecoveryKey() {
@@ -196,6 +219,9 @@ port.on("message", async ({ data }: { data: CoreRequest }) => {
     };
   }
   noteAnchor();
-  if (anchor) reply.anchor = anchor;
+  if (anchor && bucket) {
+    reply.anchor = anchor;
+    reply.bucket = bucket;
+  }
   port.postMessage(reply);
 });

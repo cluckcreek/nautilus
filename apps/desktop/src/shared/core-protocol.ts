@@ -72,6 +72,8 @@ export type CoreResponse = {
    * saves it, to notice an older one being put back (spec §7.5).
    */
   anchor?: VaultAnchor;
+  /** The bucket `anchor` belongs to. */
+  bucket?: string;
 } & (
   | { ok: true; value: unknown }
   | {

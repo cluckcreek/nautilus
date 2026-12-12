@@ -592,6 +592,9 @@ export function unlock(
   for (const s of v.slots) {
     if (s.type !== wanted) continue; // unknown types are skipped (spec §7.2)
     try {
+      // A genuine slot is 106 bytes; longer ones could open under many keys (spec §7.2).
+      if (fromB64u(s.wrappedKey as string).length !== 106)
+        throw new FormatError("wrapped key length");
       const kek =
         "passphrase" in secret
           ? passphraseKek(secret.passphrase, s.kdf)

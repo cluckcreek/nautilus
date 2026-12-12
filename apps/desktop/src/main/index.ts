@@ -172,12 +172,32 @@ async function device(): Promise<DeviceInfo> {
   }
 }
 
-/** Saves what vault.json looked like, so an older copy is noticed next time (spec §7.5). */
-async function remember(anchor: VaultAnchor): Promise<void> {
-  const c = await config.load();
-  const seen = c.storage?.seen;
-  if (!c.storage || (seen?.bodyHash === anchor.bodyHash && seen.rev === anchor.rev)) return;
-  await config.save({ ...c, storage: { ...c.storage, seen: anchor } });
+/** The anchor saves in progress, one after another. */
+let saving: Promise<void> = Promise.resolve();
+
+/**
+ * Saves what vault.json looked like, so an older copy is noticed next time (spec §7.5). Replies come
+ * in concurrently, so this never goes back to a lower revision, except to the document the user
+ * accepted, and saves only for the bucket the anchor came from.
+ */
+function remember(anchor: VaultAnchor, bucket: string): Promise<void> {
+  const save = async () => {
+    const c = await config.load();
+    const seen = c.storage?.seen;
+    if (c.storage?.bucket !== bucket) return;
+    const isAccepted =
+      accepted?.vaultId === anchor.vaultId && accepted.bodyHash === anchor.bodyHash;
+    if (seen && !isAccepted) {
+      if (seen.vaultId === anchor.vaultId && anchor.rev <= seen.rev) return;
+      // Another vault only replaces the anchor once the user accepted it, which the check above
+      // allowed. Core refuses it otherwise, so it can't get here.
+      if (seen.vaultId !== anchor.vaultId) return;
+    }
+    await config.save({ ...c, storage: { ...c.storage, seen: anchor } });
+  };
+  const run = saving.then(save);
+  saving = run.catch(() => {});
+  return run;
 }
 
 /** The vault.json the last unlock refused as rolled back or foreign, and the one the user accepted. */

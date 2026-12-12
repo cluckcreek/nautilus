@@ -62,8 +62,12 @@ export function explain(
       return "Nautilus lost contact with AWS and can't tell whether your vault was created. Keep this passphrase and try again. If the vault turns out to exist already, restart Nautilus and unlock it with this passphrase.";
     return "Nautilus lost contact with AWS and can't tell whether the change was saved. Try again.";
   }
+  if (err.name === "SlotDamagedError")
+    return "These are the right words, but the part of the vault file they open was changed outside Nautilus, so they may stop working. Make a new recovery key instead.";
   if (err.name === "SlotReplacedError")
     return "The recovery key was changed on another device in the meantime, so nothing was changed here. The words confirmed on that device are the ones that work.";
+  if (err.name === "RollbackError" && context === "newWords")
+    return "Nautilus can't tell whether the new recovery key was saved, because the vault file in the bucket is now an older or different one. Keep both the old and the new words. Lock the vault, then unlock it to look into this.";
   if (err.name === "RollbackError" && CANT_TELL.test(m))
     return "This vault has changed so often since this computer last opened it that Nautilus can't check whether someone put an old copy back in between. That is expected if this computer hasn't been used for a long time.";
   if (err.name === "RollbackError")

@@ -5,6 +5,8 @@ import {
   createVault,
   EnvelopeType,
   keySlotBindingName,
+  FormatError,
+  MAX_VAULT_JSON,
   MemoryStore,
   openVault,
   recoveryKek,
@@ -469,6 +471,16 @@ describe("writes that fail without a clear outcome (spec §7.4)", () => {
     expect(await errorName(() => v.updateBody(() => {}))).toBe("OutcomeUnknownError");
   });
 
+  it("waits for a confirm still on its way before saying what a cancel changed (review 3, #28)", async () => {
+    const { v, recoveryWords, opens } = await flakyVault();
+    const pending = v.newRecoveryKey();
+    const words = pending.words;
+    const [confirmed, cancelled] = await Promise.all([pending.confirm(words), pending.cancel()]);
+    expect(confirmed).toBeUndefined();
+    expect(cancelled).toEqual({ replaced: true });
+    expect([await opens(words), await opens(recoveryWords)]).toEqual([true, false]);
+  });
+
   it("createVault finds out whether its vault was created", async () => {
     for (const lands of [true, false]) {
       const store = new MemoryStore();
@@ -637,6 +649,25 @@ describe("damaged key slots (spec §7.3)", () => {
     expect(v.damagedSlots.map((s) => s.type)).toEqual(["passphrase"]);
   });
 
+  it("doesn't confirm words whose slot was changed, and says why (spec §7.2)", async () => {
+    const { store, recoveryWords } = await newVault();
+    tamper(store, (j) => (j.keySlots[1].note = "x"));
+    const v = await (await openVault(store)).unlockWithPassphrase(PASS);
+    expect(await errorName(() => v.confirmRecovery(recoveryWords))).toBe("SlotDamagedError");
+    expect(v.recoveryConfirmed).toBe(false);
+  });
+
+  it("skips a slot of the wrong length before running its KDF (spec §7.2)", async () => {
+    const { store, recoveryWords } = await newVault();
+    tamper(store, (j) => {
+      const w = Buffer.from(j.keySlots[0].wrappedKey, "base64url");
+      j.keySlots[0].wrappedKey = Buffer.concat([w, Buffer.alloc(64)]).toString("base64url");
+      j.keySlots[0].kdf.opslimit = 99; // out of bounds, so running the KDF would give a FormatError
+    });
+    await expect((await openVault(store)).unlockWithPassphrase(PASS)).rejects.toThrow(/106 bytes/);
+    (await (await openVault(store)).unlockWithRecoveryWords(recoveryWords)).lock();
+  });
+
   it("doesn't confirm words whose slot holds some other key", async () => {
     const { store, vault, recoveryWords } = await newVault();
     const recovery = wordsToRecoveryKey(recoveryWords);
@@ -652,6 +683,33 @@ describe("damaged key slots (spec §7.3)", () => {
     });
     const v = await (await openVault(store)).unlockWithPassphrase(PASS);
     expect(await errorName(() => v.confirmRecovery(recoveryWords))).toBe("AuthError");
+  });
+});
+
+describe("the size of vault.json (spec §7)", () => {
+  it("is written compactly when indenting would make it too large, and never too large", async () => {
+    const { store } = await newVault();
+    const mem = store as MemoryStore;
+    const json = readJson(mem);
+    json.x = Array.from({ length: 700_000 }, () => 0);
+    mem.tamper(VAULT_JSON_KEY, Buffer.from(JSON.stringify(json)));
+    const v = await (await openVault(store)).unlockWithPassphrase(PASS);
+    await v.updateBody(() => {});
+    expect(mem.peek(VAULT_JSON_KEY)!.length).toBeLessThanOrEqual(MAX_VAULT_JSON);
+    expect((await openVault(store)).document.keySlots).toHaveLength(2);
+
+    const before = mem.peek(VAULT_JSON_KEY)!;
+    await expect(
+      v.updateBody((b) => {
+        b.devices.push({
+          id: Buffer.alloc(16),
+          name: "x".repeat(1_500_000),
+          pub: Buffer.alloc(32),
+          added: 1,
+        });
+      }),
+    ).rejects.toThrow(FormatError);
+    expect(mem.peek(VAULT_JSON_KEY)!.equals(before)).toBe(true);
   });
 });
 

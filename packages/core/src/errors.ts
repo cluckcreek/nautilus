@@ -40,6 +40,12 @@ export class OutcomeUnknownError extends NautilusError {}
 /** The key slot being replaced was itself replaced on another device (spec §7.2). Nothing was written. */
 export class SlotReplacedError extends ConflictError {}
 
+/**
+ * The key slot was changed outside Nautilus (spec §7.3), so the secret that opens it can't be
+ * confirmed. Offer to replace it.
+ */
+export class SlotDamagedError extends NautilusError {}
+
 /** Identifies one version of vault.json: what the user accepts when they accept a change. */
 export interface DocumentId {
   /** Hex. */

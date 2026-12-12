@@ -6,6 +6,7 @@ import {
   OutcomeUnknownError,
   RequestRefusedError,
   RollbackError,
+  SlotDamagedError,
   SlotReplacedError,
   UnsupportedError,
   VaultExistsError,
@@ -22,7 +23,7 @@ import {
 } from "../crypto/kdf.js";
 import { recoveryKeyToWords, wordsToRecoveryKey } from "../crypto/recovery.js";
 import { randomBytes, SecretKey, wipe } from "../crypto/secret.js";
-import { fromB64u, toB64u, toHex } from "../format/encoding.js";
+import { toB64u, toHex } from "../format/encoding.js";
 import { EnvelopeType, openEnvelope, sealEnvelope } from "../format/envelope.js";
 import { keySlotBindingName, VAULT_JSON_KEY } from "../format/names.js";
 import {
@@ -39,6 +40,7 @@ import {
   slotHash,
   SUPPORTED_FEATURES,
   VaultDocument,
+  wrappedKeyOf,
   type KeySlotJson,
 } from "../format/vault-document.js";
 import type { ObjectStore } from "../store/object-store.js";
@@ -265,7 +267,7 @@ function recoverySlotFor(doc: VaultDocument, vk: SecretKey, words: string): stri
       for (const slot of doc.slotsOfType("recovery")) {
         try {
           const held = SecretKey.take(
-            openEnvelope(fromB64u(slot.wrappedKey), {
+            openEnvelope(wrappedKeyOf(slot), {
               expectedType: EnvelopeType.KeySlot,
               key: kek,
               vaultId: doc.vaultId,
@@ -489,9 +491,10 @@ export class LockedVault {
     for (const slot of slots) {
       let vkBytes: Buffer;
       try {
+        const wrapped = wrappedKeyOf(slot); // before the KDF, which may be the expensive part
         const kek = await kekFor(slot);
         try {
-          vkBytes = openEnvelope(fromB64u(slot.wrappedKey), {
+          vkBytes = openEnvelope(wrapped, {
             expectedType: EnvelopeType.KeySlot,
             key: kek,
             vaultId: this.vaultId,
@@ -609,10 +612,13 @@ export class UnlockedVault {
   /**
    * Records that the user re-typed the recovery words: `typed` must unwrap this vault's key from
    * one of its recovery slots (AuthError otherwise, FormatError if it isn't a valid set of words).
-   * SlotReplacedError if another device has replaced the recovery key since.
+   * SlotReplacedError if another device has replaced the recovery key since. SlotDamagedError if
+   * that slot was changed outside Nautilus: then offer a new recovery key (spec §7.2).
    */
   async confirmRecovery(typed: string): Promise<void> {
     const id = recoverySlotFor(this.#doc, this.#vaultKey(), typed);
+    if (this.damagedSlots.some((s) => s.id === id))
+      throw new SlotDamagedError("the recovery key's slot was changed outside Nautilus");
     await this.#update((doc, body) => {
       if (!doc.slotsOfType("recovery").some((s) => s.id === id))
         throw new SlotReplacedError("the recovery key was changed on another device");
@@ -640,13 +646,17 @@ export class UnlockedVault {
       async (typed) => {
         if (!pending.matches(typed)) throw new AuthError("the words typed don't match");
         slot ??= recoverySlot(this.#vaultKey(), this.vaultId, pending.key);
+        // Unsettled from before the request goes out: a cancel meanwhile must wait for the answer.
+        const before = unsettled;
+        unsettled = true;
         try {
           await this.#replaceSlot(slot, created, replacing);
         } catch (e) {
           if (e instanceof ConflictError) unsettled = false;
-          else if (!(e instanceof RequestRefusedError)) unsettled = true;
+          else if (e instanceof RequestRefusedError) unsettled = before;
           throw e;
         }
+        unsettled = false;
         pending.discard();
       },
       async () => {

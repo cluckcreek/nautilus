@@ -1027,6 +1027,19 @@ function vault() {
       slots: [passSlot, { ...recSlot, wrappedKey }],
     });
   }
+  // A genuine wrap of the VK, padded to 128 bytes: it would open, but has the wrong length.
+  const longWrap = seal({
+    key: recoveryKek,
+    type: 0x01,
+    vaultId,
+    name: `keyslot/recovery/${recSlotId}`,
+    nonce: det("variant-long-slot", 24),
+    body: Buffer.alloc(0),
+    rawPlaintext: cat(Buffer.from([0]), vk, Buffer.from([0x80]), Buffer.alloc(128 - 34)),
+  });
+  resealed("wrapped key of 170 bytes, which would otherwise open", "FormatError", {
+    slots: [passSlot, { ...recSlot, wrappedKey: b64u(longWrap) }],
+  });
   resealed("recovery slot sealed under another slot type's binding name", "AuthError", {
     slots: [{ ...recSlot, wrappedKey: wrap(recoveryKek, "passphrase", recSlotId, "variant-type") }],
   });

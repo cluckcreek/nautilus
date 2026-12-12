@@ -69,6 +69,8 @@ describe("error explanations", () => {
     expect(explain(unknown, "create")).toContain("Keep this passphrase");
     expect(explain(unknown, "other")).toContain("can't tell whether");
     expect(explain(err("AuthError", "vault is locked"), "newWords")).toContain("has locked");
+    expect(explain(err("SlotDamagedError", "x"), "words")).toContain("new recovery key");
+    expect(explain(err("RollbackError", "x"), "newWords")).toContain("Keep both");
     expect(explain(err("Weird", "boom"), "other")).toBe("Something went wrong: boom");
   });
 });

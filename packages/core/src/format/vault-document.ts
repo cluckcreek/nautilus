@@ -12,6 +12,8 @@ export const MAX_VAULT_JSON = 2 * 1024 * 1024;
 export const MAX_VAULT_JSON_DEPTH = 32;
 /** Most passphrase or recovery slots a document may hold (spec §7.2): each costs a KDF run. */
 export const MAX_SLOTS_PER_TYPE = 8;
+/** The length of a key slot's wrappedKey: header, nonce, the VK padded to 64 bytes, tag (spec §7.2). */
+export const WRAPPED_KEY_BYTES = 2 + 24 + 64 + 16;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Rejects nesting deeper than MAX_VAULT_JSON_DEPTH. Iterative, so depth itself can't hurt it. */
@@ -241,9 +243,29 @@ export class VaultDocument {
     return VaultDocument.parse(JSON.stringify({ ...this.json, body }));
   }
 
+  /**
+   * The document as stored: indented, unless that would pass the 2 MiB that readers accept (spec §7).
+   * FormatError if even the compact form does, so a writer never sends a file nobody can open.
+   */
   serialize(): Buffer {
-    return Buffer.from(JSON.stringify(this.json, null, 2) + "\n", "utf8");
+    const pretty = Buffer.from(JSON.stringify(this.json, null, 2) + "\n", "utf8");
+    if (pretty.length <= MAX_VAULT_JSON) return pretty;
+    const compact = Buffer.from(JSON.stringify(this.json), "utf8");
+    if (compact.length > MAX_VAULT_JSON)
+      throw new FormatError("vault.json would be larger than 2 MiB");
+    return compact;
   }
+}
+
+/**
+ * A slot's wrapped key. FormatError unless it is exactly as long as one holding a VK: a longer
+ * ciphertext can be made to open under many keys (spec §7.2, §14.1).
+ */
+export function wrappedKeyOf(slot: KeySlotJson): Buffer {
+  const w = fromB64u(slot.wrappedKey);
+  if (w.length !== WRAPPED_KEY_BYTES)
+    throw new FormatError(`key slot ${slot.id}'s wrapped key is not ${WRAPPED_KEY_BYTES} bytes`);
+  return w;
 }
 
 /** Reads and bounds-checks a passphrase slot's kdf (spec §5.3, §7.2). */

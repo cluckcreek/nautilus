@@ -394,6 +394,7 @@ def unlock(doc, how, secret):
         if slot["type"] != how:
             continue
         try:
+            need(len(b64u(slot["wrappedKey"])) == 106, "wrapped key length")
             if how == "recovery":
                 kek = hkdf(words_to_key(secret), "nautilus/v1/recovery-kek")
             else:

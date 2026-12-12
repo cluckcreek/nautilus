@@ -33,7 +33,7 @@ export class CoreHost {
   constructor(
     readonly entry: string,
     /** Saves the anchor that came with a reply. It runs before the caller gets the reply. */
-    readonly saveAnchor: (a: VaultAnchor) => Promise<void>,
+    readonly saveAnchor: (a: VaultAnchor, bucket: string) => Promise<void>,
   ) {}
 
   async #receive(m: CoreResponse): Promise<void> {
@@ -41,7 +41,8 @@ export class CoreHost {
     if (!p) return;
     this.#pending.delete(m.id);
     let saveError: Error | undefined;
-    if (m.anchor) await this.saveAnchor(m.anchor).catch((e: Error) => (saveError = e));
+    if (m.anchor && m.bucket)
+      await this.saveAnchor(m.anchor, m.bucket).catch((e: Error) => (saveError = e));
     if (!m.ok) p.reject(new CoreError(m.error, m.refused));
     else if (saveError) p.reject(saveError);
     else p.resolve(m.value);

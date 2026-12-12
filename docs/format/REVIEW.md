@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                                                                                                            |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`.                                                                                                       |
-| Reviewer(s)                | Reviews 1–3: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                      |
-| Review dates               | Review 1: 2026-12-11. Reviews 2 and 3: 2026-12-12                                                                                                                                                                                                                |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**, with 9 new findings (28–36), all open. Not signed off. |
+| Field                      | Value                                                                                                                                                                                                                                                                             |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`.                                                                                                                        |
+| Reviewer(s)                | Reviews 1–3: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                       |
+| Review dates               | Review 1: 2026-12-11. Reviews 2 and 3: 2026-12-12                                                                                                                                                                                                                                 |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Not signed off. |
 
 ## Scope given to reviewers
 
@@ -793,17 +793,41 @@ new recovery key (18; see 28) and rewriting `vault.json` (25; see 29).
 
 ### New findings
 
-| #   | Section                 | Finding                                                                                              | Severity | Format | Resolution |
-| --- | ----------------------- | ---------------------------------------------------------------------------------------------------- | -------- | ------ | ---------- |
-| 28  | §7.4; `vault.ts`        | Cancelling while a confirm is still running says the old words work, when the new ones replaced them | Medium   | No     | Open       |
-| 29  | §7; `vault-document.ts` | Core can write a `vault.json` larger than 2 MiB, which no reader will open                           | Medium   | No     | Open       |
-| 30  | §8.3                    | Index files that a crashed prune left behind come back into use once their superseder is gone        | Medium   | Yes    | Open       |
-| 31  | §9, §10, §11.1          | Nothing says how to restore names and paths safely: `..\`, case collisions and symlinks              | Medium   | Yes    | Open       |
-| 32  | §6.2, §7.2; `vault.ts`  | A key slot's `wrappedKey` may be of any length, so one slot can be made to open under many keys      | Low      | Yes    | Open       |
-| 33  | §10, §11.4              | A run that sleeps past its lock's expiry can commit a snapshot whose packs prune has deleted         | Low      | Yes    | Open       |
-| 34  | §7.5; desktop app       | The app can save an older anchor over a newer one                                                    | Low      | No     | Open       |
-| 35  | §11.1, §11.2, §11.3     | Device IDs and sequence numbers appear twice, and nothing says they must agree                       | Low      | Yes    | Open       |
-| 36  | Several                 | Smaller points                                                                                       | Info     | No     | Open       |
+| #   | Section                 | Finding                                                                                              | Severity | Format | Resolution           |
+| --- | ----------------------- | ---------------------------------------------------------------------------------------------------- | -------- | ------ | -------------------- |
+| 28  | §7.4; `vault.ts`        | Cancelling while a confirm is still running says the old words work, when the new ones replaced them | Medium   | No     | Fixed                |
+| 29  | §7; `vault-document.ts` | Core can write a `vault.json` larger than 2 MiB, which no reader will open                           | Medium   | No     | Fixed                |
+| 30  | §8.3                    | Index files that a crashed prune left behind come back into use once their superseder is gone        | Medium   | Yes    | Fixed (§8.3)         |
+| 31  | §9, §10, §11.1          | Nothing says how to restore names and paths safely: `..\`, case collisions and symlinks              | Medium   | Yes    | Fixed (§9.2, §11.1)  |
+| 32  | §6.2, §7.2; `vault.ts`  | A key slot's `wrappedKey` may be of any length, so one slot can be made to open under many keys      | Low      | Yes    | Fixed (§7.2)         |
+| 33  | §10, §11.4              | A run that sleeps past its lock's expiry can commit a snapshot whose packs prune has deleted         | Low      | Yes    | Fixed (§10, §11.4)   |
+| 34  | §7.5; desktop app       | The app can save an older anchor over a newer one                                                    | Low      | No     | Fixed                |
+| 35  | §11.1, §11.2, §11.3     | Device IDs and sequence numbers appear twice, and nothing says they must agree                       | Low      | Yes    | Fixed (§11.1, §11.2) |
+| 36  | Several                 | Smaller points                                                                                       | Info     | No     | Fixed (§7.2)         |
+
+### Resolutions of Review 3 (2026-12-12)
+
+Changed by Claude Opus 5.5 again, so new work for a later reviewer to check.
+
+28. A confirm counts as unsettled from before it sends anything, so a `cancel` meanwhile queues
+    behind it and reports what happened. A test runs the two together, and fails without the fix.
+29. `serialize` writes compact JSON when indenting would pass 2 MiB, and refuses with FormatError,
+    having sent nothing, if even that is too large.
+30. §8.3 makes `supersedes` carry over names that still exist, and has a run check that a pack
+    exists before it relies on an index entry for it. Nothing reads index files yet (M1).
+31. New §9.2 on restoring and syncing safely. §11.1 applies the rules for names to each part of an
+    op's path. Nothing restores yet (M1).
+32. Readers skip a slot whose `wrappedKey` isn't 106 bytes, before running its KDF. A new vector holds
+    a genuine wrap padded to 170 bytes, and all three readers reject it.
+33. §11.4 has the check before committing and before deleting, and §10's commit rule refers to it.
+34. Main saves anchors one at a time, only for the bucket they came from, and never to a lower
+    revision unless the user accepted that document. The core process locks a vault that finishes
+    unlocking after the bucket was changed.
+35. Readers reject a payload whose `device` or `seq` differs from its key, and §11.2 says what the
+    audit chain can't show.
+36. `confirmRecovery` throws the new SlotDamagedError, and the app suggests a new recovery key. A
+    cancel refused because of a rollback tells the user to keep both sets of words and lock the
+    vault.
 
 ### 28. Cancelling during a confirm gives the wrong answer (Medium)
 
