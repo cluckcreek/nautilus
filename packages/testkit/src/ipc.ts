@@ -7,13 +7,16 @@
  */
 import {
   ConflictError,
+  FormatError,
   NautilusError,
   NotFoundError,
+  type ByteRange,
   type GetOptions,
   type ListOptions,
   type ObjectInfo,
   type ObjectStore,
   type PutOptions,
+  type RangeResult,
   type StoredObject,
 } from "@nautilus/core";
 import type { Ctx } from "./scenarios.js";
@@ -26,6 +29,7 @@ export interface OpRequest {
   key: string;
   body?: Uint8Array;
   etag?: string;
+  range?: ByteRange;
   opts?: GetOptions | PutOptions | ListOptions;
 }
 
@@ -40,7 +44,9 @@ export type ChildMessage =
 
 const errorTypes: Record<string, new (msg: string) => Error> = {
   ConflictError,
+  FormatError,
   NotFoundError,
+  RangeError,
 };
 
 /** Child side: an ObjectStore that forwards each operation to the parent. */
@@ -74,6 +80,10 @@ export class IpcStore implements ObjectStore {
     const v = await this.#call<StoredObject>({ op: "get", key, ...(opts ? { opts } : {}) });
     return { body: Buffer.from(v.body), etag: v.etag };
   }
+  async getRange(key: string, range: ByteRange): Promise<RangeResult> {
+    const v = await this.#call<RangeResult>({ op: "getRange", key, range });
+    return { ...v, body: Buffer.from(v.body) };
+  }
   head(key: string): Promise<ObjectInfo | null> {
     return this.#call({ op: "head", key });
   }
@@ -101,6 +111,8 @@ export async function serve(store: ObjectStore, r: OpRequest): Promise<unknown> 
   switch (r.op) {
     case "get":
       return store.get(r.key, r.opts as GetOptions);
+    case "getRange":
+      return store.getRange(r.key, r.range!);
     case "head":
       return store.head(r.key);
     case "putIfAbsent":

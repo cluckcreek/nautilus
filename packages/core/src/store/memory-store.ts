@@ -1,13 +1,17 @@
 import { createHash } from "node:crypto";
 import { ConflictError, FormatError, NotFoundError } from "../errors.js";
 import { sha256Base64 } from "./checksum.js";
-import type {
-  GetOptions,
-  ListOptions,
-  ObjectInfo,
-  ObjectStore,
-  PutOptions,
-  StoredObject,
+import {
+  checkByteRange,
+  suffixBounds,
+  type ByteRange,
+  type GetOptions,
+  type ListOptions,
+  type ObjectInfo,
+  type ObjectStore,
+  type PutOptions,
+  type RangeResult,
+  type StoredObject,
 } from "./object-store.js";
 
 interface Entry {
@@ -27,6 +31,17 @@ export class MemoryStore implements ObjectStore {
     if (opts?.maxBytes !== undefined && e.body.length > opts.maxBytes)
       throw new FormatError(`${key} is larger than ${opts.maxBytes} bytes`);
     return { body: Buffer.from(e.body), etag: e.etag };
+  }
+
+  async getRange(key: string, range: ByteRange): Promise<RangeResult> {
+    checkByteRange(range);
+    const e = this.#objects.get(key);
+    if (!e) throw new NotFoundError(`no such key: ${key}`);
+    const size = e.body.length;
+    const [start, end] = suffixBounds(range, size);
+    if (start < 0 || end > size)
+      throw new FormatError(`range ${start}-${end} lies outside ${key} (${size} bytes)`);
+    return { body: Buffer.from(e.body.subarray(start, end)), size, etag: e.etag };
   }
 
   async head(key: string): Promise<ObjectInfo | null> {

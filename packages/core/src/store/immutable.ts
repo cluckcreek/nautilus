@@ -7,7 +7,8 @@ import type { ObjectStore, PutOptions } from "./object-store.js";
  * done only when the existing object is byte-identical (same SHA-256): that is a retry of
  * our own earlier write. Anything else is a ConflictError.
  *
- * Single-part uploads only; multipart packs (M1) get their own composite-checksum check.
+ * Single-part uploads only, packs included (they are at most 64 MiB), so the checksum S3 reports
+ * is the plain SHA-256 of the body.
  */
 export async function putImmutable(
   store: ObjectStore,

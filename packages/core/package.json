@@ -18,7 +18,8 @@
     "build": "tsc -b",
     "test": "vitest run",
     "fuzz": "tsc -b fuzz && node fuzz/dist/run.js",
-    "fuzz:seeds": "tsc -b fuzz && node fuzz/dist/make-seeds.js"
+    "fuzz:seeds": "tsc -b fuzz && node fuzz/dist/make-seeds.js",
+    "bench:chunker": "tsx bench/chunker.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3",

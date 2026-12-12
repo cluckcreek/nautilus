@@ -39,6 +39,8 @@ jobs:
         run: sh tools/ci/s3-emulator.sh
       - name: Unit, property, contract and crash tests
         run: pnpm test
+      - name: Chunker throughput (informational; target 150 MiB/s)
+        run: pnpm -s --filter @nautilus/core bench:chunker | tee -a "$GITHUB_STEP_SUMMARY"
 
   fuzz:
     name: Fuzz (60 s per target)
@@ -56,6 +58,16 @@ jobs:
           name: fuzz-crashers
           path: packages/core/fuzz/.work/crashers/
           if-no-files-found: ignore
+      # Artifacts need a token to download; annotations don't. Each crashing input (all are small)
+      # becomes an error annotation with its target and base64 bytes, so anyone can replay it.
+      - name: Annotate crashing inputs
+        if: failure()
+        working-directory: packages/core/fuzz/.work/crashers
+        run: |
+          for f in */*; do
+            [ -f "$f" ] || continue
+            echo "::error title=fuzz finding in ${f%%/*}::${f} ($(wc -c <"$f") bytes) base64 $(head -c 3000 "$f" | base64 -w0)"
+          done
 
   crash:
     name: Crash harness (${{ matrix.mode }}, seeds 1-100)

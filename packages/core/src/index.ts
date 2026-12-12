@@ -25,6 +25,7 @@ export {
   type Subkeys,
 } from "./crypto/hkdf.js";
 export { chunkId, blake2b256, gearTable } from "./crypto/hash.js";
+export { Chunker, MAX_CHUNK, MIN_CHUNK, NORMAL_CHUNK } from "./chunk/chunker.js";
 export {
   argon2id,
   calibrateArgon2,
@@ -167,7 +168,10 @@ export type {
   GetOptions,
   PutOptions,
   ListOptions,
+  ByteRange,
+  RangeResult,
 } from "./store/object-store.js";
+export { checkByteRange } from "./store/object-store.js";
 export { MemoryStore } from "./store/memory-store.js";
 export { S3Store, type S3StoreOptions, type AwsCredentials } from "./store/s3-store.js";
 export { putImmutable } from "./store/immutable.js";
