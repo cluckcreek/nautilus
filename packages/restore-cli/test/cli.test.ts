@@ -288,7 +288,14 @@ describe("nautilus-restore", () => {
     const to = target();
     const r = await run(v.objects, ["restore", "latest", "--to", to]);
     expect(r.code).toBe(0);
-    expect(readdirSync(to).sort()).toEqual(["Docs", "docs", "docs (2)", "root-2"]);
+    // Where case doesn't tell names apart, "Docs" is the same name as "docs" too.
+    const caseless = process.platform === "darwin" || process.platform === "win32";
+    expect(readdirSync(to).sort()).toEqual([
+      caseless ? "Docs (3)" : "Docs",
+      "docs",
+      "docs (2)",
+      "root-2",
+    ]);
     expect(r.err).toMatch(/renamed: \/b\/docs -> docs \(2\)/);
     const ls = await run(v.objects, ["ls", "latest", "C:\\Users\\me\\Docs\\sub"]);
     expect(ls.code).toBe(0);
