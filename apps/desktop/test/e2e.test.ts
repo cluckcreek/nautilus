@@ -6,6 +6,7 @@
  */
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -439,6 +440,53 @@ describe.runIf(enabled)("desktop app", () => {
     await folders.getByRole("button", { name: "Remove" }).click();
     await folders.getByRole("button", { name: "Stop backing it up" }).click();
     await expect.poll(() => folders.textContent()).toContain("No folders yet");
+  });
+
+  it("backs up without asking only if told to: the vault then opens by itself", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    let { app, page } = await launch(userData);
+    await connect(page, await newBucket());
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    const kept = join(userData, "secrets", "unattended-vk.bin");
+    expect(existsSync(kept)).toBe(false);
+
+    // Off by default: the warning comes first, and cancelling it changes nothing.
+    await page.getByRole("button", { name: "Back up without asking…" }).click();
+    await expect
+      .poll(() => page.getByRole("alert").first().textContent())
+      .toContain("Anyone who can use your account on this computer can then read all your backups");
+    await shot(page, "9-unattended-warning");
+    await page.getByRole("button", { name: "Cancel" }).click();
+    expect(existsSync(kept)).toBe(false);
+    await page.getByRole("button", { name: "Back up without asking…" }).click();
+    await page.getByRole("button", { name: "Keep the key on this computer" }).click();
+    await expect
+      .poll(() => page.getByRole("button", { name: "Stop backing up without asking" }).count())
+      .toBe(1);
+    expect(existsSync(kept)).toBe(true);
+    // Encrypted by the keychain: the key isn't in the file as it is.
+    expect(readFileSync(kept).length).toBeGreaterThan(48);
+
+    // A relaunch opens the vault without the passphrase.
+    await close(app);
+    ({ app, page } = await launch(userData));
+    await unlocked(page);
+    // Locking it stays locked (until the app starts again, or the computer wakes).
+    await page.getByRole("button", { name: "Lock" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+
+    // Off erases the key: the next launch asks for the passphrase again.
+    await page.getByRole("button", { name: "Stop backing up without asking" }).click();
+    await expect
+      .poll(() => page.getByRole("button", { name: "Back up without asking…" }).count())
+      .toBe(1);
+    expect(existsSync(kept)).toBe(false);
+    await close(app);
+    ({ app, page } = await launch(userData));
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {

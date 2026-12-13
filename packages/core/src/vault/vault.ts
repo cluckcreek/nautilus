@@ -481,6 +481,26 @@ export class LockedVault {
     }
   }
 
+  /**
+   * Opens the vault with its key itself, as kept on this device for "Back up without asking"
+   * (`UnlockedVault.exportVaultKey`). Throws AuthError if it isn't this vault's key (the body
+   * doesn't open), and RollbackError as the other unlocks do. The caller keeps `key` and wipes it.
+   */
+  async unlockWithVaultKey(key: Uint8Array): Promise<UnlockedVault> {
+    if (key.length !== 32) throw new FormatError("a vault key is 32 bytes");
+    const vk = SecretKey.from(key);
+    const keys = deriveSubkeys(vk);
+    try {
+      const body = openBody(keys, this.document);
+      if (this.anchor) checkNotRolledBack(this.anchor, this.document, body);
+      return new UnlockedVault(this.store, this.document, this.etag, vk, keys, body);
+    } catch (e) {
+      disposeSubkeys(keys);
+      vk.dispose();
+      throw e;
+    }
+  }
+
   async #unlock(
     type: string,
     kekFor: (slot: KeySlotJson) => Promise<SecretKey>,
@@ -707,6 +727,14 @@ export class UnlockedVault {
   get keys(): Subkeys {
     if (!this.#keys) throw new AuthError("vault is locked");
     return this.#keys;
+  }
+
+  /**
+   * A copy of the vault key, for "Back up without asking" only: whoever holds it can read every
+   * backup without the passphrase. The caller wipes it.
+   */
+  exportVaultKey(): Buffer {
+    return Buffer.from(this.#vaultKey().bytes);
   }
 
   #vaultKey(): SecretKey {

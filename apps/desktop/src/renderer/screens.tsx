@@ -568,6 +568,8 @@ export function Home({
             ))}
           </ul>
         </dd>
+        <dt>Without asking</dt>
+        <dd>{state.unattended ? "On" : "Off"}</dd>
         <dt>Recovery key</dt>
         <dd>
           {vault.damaged.recovery
@@ -577,6 +579,7 @@ export function Home({
               : "Not confirmed"}
         </dd>
       </dl>
+      <Unattended on={state.unattended} onState={onState} />
       <ErrorLine text={error} />
       <div className="row">
         <button
@@ -598,5 +601,65 @@ export function Home({
         )}
       </div>
     </Page>
+  );
+}
+
+// ---- back up without asking (M1-19) ----
+
+/** The design doc's warning: whoever can use this OS account can read the backups. */
+export const UNATTENDED_WARNING =
+  "Anyone who can use your account on this computer can then read all your backups, without " +
+  "your passphrase or recovery words.";
+
+function Unattended({ on, onState }: { on: boolean; onState: SetState }) {
+  const [asking, setAsking] = useState(false);
+  const { busy, error, run } = useAction();
+  const set = (value: boolean) =>
+    void run(
+      async () => {
+        onState(await call("setUnattended", value));
+        setAsking(false);
+      },
+      (e) => explain(e, "other"),
+    );
+  return (
+    <div className="unattended">
+      {on ? (
+        <>
+          <p>
+            <b>Backing up without asking.</b> This computer keeps the vault key, so Nautilus opens
+            the vault by itself when it starts and when the computer wakes, and backups run without
+            your passphrase. {UNATTENDED_WARNING}
+          </p>
+          <button disabled={busy} onClick={() => set(false)}>
+            Stop backing up without asking
+          </button>
+        </>
+      ) : asking ? (
+        <div className="banner" role="alert">
+          <p>
+            <b>Back up without asking?</b> Nautilus will keep the vault key in this computer&apos;s
+            keychain, so backups run after a restart before you unlock it. {UNATTENDED_WARNING}{" "}
+            Leave this off unless backups must run while nobody is there to unlock Nautilus.
+          </p>
+          <div className="row">
+            <button disabled={busy} onClick={() => set(true)}>
+              Keep the key on this computer
+            </button>
+            <button className="link" onClick={() => setAsking(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <p className="muted">After a restart, backups wait until you unlock the vault.</p>
+          <button disabled={busy} onClick={() => setAsking(true)}>
+            Back up without asking…
+          </button>
+        </>
+      )}
+      <ErrorLine text={error} />
+    </div>
   );
 }

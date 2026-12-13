@@ -67,6 +67,11 @@ export const methods = {
   cancelBackup: z.tuple([]),
   backupStatus: z.tuple([]),
   setSchedule: z.tuple([ScheduleSchema]),
+  /**
+   * "Back up without asking": keep the vault key in the OS keychain, so the vault opens by itself
+   * when Nautilus starts or the computer wakes. Off erases the key.
+   */
+  setUnattended: z.tuple([z.boolean()]),
   /** The folders being backed up, with their exclude patterns. */
   listRoots: z.tuple([]),
   /** Asks the user for a folder (main shows the dialog: the renderer never names a path). */
@@ -110,7 +115,14 @@ export type AppState =
   /** `vanished`: this computer had opened a vault in this bucket, and its vault.json is gone. */
   | { stage: "create"; bucket: string; region: string; vanished: boolean }
   | { stage: "unlock"; bucket: string; region: string }
-  | { stage: "unlocked"; bucket: string; region: string; vault: VaultInfo };
+  | {
+      stage: "unlocked";
+      bucket: string;
+      region: string;
+      vault: VaultInfo;
+      /** "Back up without asking" is on: this computer keeps the vault key (M1-19). */
+      unattended: boolean;
+    };
 
 export interface Results {
   state: AppState;
@@ -131,6 +143,7 @@ export interface Results {
   cancelBackup: BackupStatus;
   backupStatus: BackupStatus;
   setSchedule: BackupStatus;
+  setUnattended: AppState;
   listRoots: RootsInfo;
   addRoot: RootsInfo;
   removeRoot: RootsInfo;

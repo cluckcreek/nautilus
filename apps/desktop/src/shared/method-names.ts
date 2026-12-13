@@ -18,6 +18,7 @@ export const METHOD_NAMES = [
   "cancelBackup",
   "backupStatus",
   "setSchedule",
+  "setUnattended",
   "listRoots",
   "addRoot",
   "removeRoot",

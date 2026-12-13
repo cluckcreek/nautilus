@@ -128,6 +128,41 @@ describe("unlocking", () => {
     expect(await errorName(() => locked.unlockWithRecoveryWords(otherWords))).toBe("AuthError");
   });
 
+  it("opens with the vault key itself, kept for unattended backups, and only this vault's", async () => {
+    const { store, vault } = await newVault();
+    const key = vault.exportVaultKey();
+    expect(key).toHaveLength(32);
+    const v = await (await openVault(store)).unlockWithVaultKey(key);
+    expect(v.keys.meta.bytes.equals(vault.keys.meta.bytes)).toBe(true);
+    expect(v.recoveryConfirmed).toBe(vault.recoveryConfirmed);
+    // The copy is the caller's: locking either vault leaves it be.
+    v.lock();
+    expect(key.equals(vault.exportVaultKey())).toBe(true);
+    const { vault: other } = await newVault();
+    const locked = await openVault(store);
+    expect(await errorName(() => locked.unlockWithVaultKey(other.exportVaultKey()))).toBe(
+      "AuthError",
+    );
+    expect(await errorName(() => locked.unlockWithVaultKey(key.subarray(0, 31)))).toBe(
+      "FormatError",
+    );
+    vault.lock();
+    expect(await errorName(async () => vault.exportVaultKey())).toBe("AuthError");
+  });
+
+  it("checks the anchor when opening with the vault key, as with the passphrase", async () => {
+    const { store, vault } = await newVault();
+    const mem = store as MemoryStore;
+    const old = mem.peek(VAULT_JSON_KEY)!;
+    const key = vault.exportVaultKey();
+    await vault.changePassphrase("new", { kdf });
+    const { anchor } = vault;
+    mem.tamper(VAULT_JSON_KEY, old);
+    expect(
+      await errorName(async () => (await openVault(store, { anchor })).unlockWithVaultKey(key)),
+    ).toBe("RollbackError");
+  });
+
   it("rejects out-of-bounds Argon2id parameters before deriving", async () => {
     const { store } = await newVault();
     const json = readJson(store as MemoryStore);

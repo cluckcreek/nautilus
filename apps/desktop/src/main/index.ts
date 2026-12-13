@@ -236,8 +236,43 @@ async function unlock(run: (known: Known) => Promise<void>): Promise<AppState> {
   }
   refused = accepted = undefined;
   scheduler?.unlocked();
-  return state();
+  return stateNow();
 }
+
+// ---- backing up without asking (M1-19) ----
+
+/** The unattended unlock under way, if any. */
+let unattended: Promise<void> = Promise.resolve();
+
+/**
+ * With "Back up without asking" on, opens the vault with the key this computer keeps: when
+ * Nautilus starts, and when the computer wakes or the screen unlocks (which locked it). Never
+ * after the user locks it themselves, until one of those happens.
+ */
+function unlockUnattended(): void {
+  unattended = unattended.then(async () => {
+    if (keychainProblem || !(await secrets.has(SecretNames.UnattendedVaultKey))) return;
+    const saved = await secrets.get(SecretNames.UnattendedVaultKey);
+    if (!saved) return;
+    try {
+      if ((await stateNow()).stage !== "unlock") return;
+      const d = await device();
+      await unlock((known) => core.call("unlockWithVaultKey", saved, d, known));
+    } catch (e) {
+      // A key that doesn't open this vault (it was replaced) is no use: forget it. Anything else,
+      // such as the network or a rollback warning, leaves the vault for the user to unlock.
+      const name = (e as Error).name;
+      if (name === "AuthError" || name === "FormatError")
+        await secrets.delete(SecretNames.UnattendedVaultKey).catch(() => {});
+      console.warn(`opening the vault without asking failed: ${(e as Error).message}`);
+    } finally {
+      saved.fill(0);
+    }
+  });
+}
+
+/** Erases the kept vault key: the vault it opens is no longer this computer's. */
+const forgetVaultKey = () => secrets.delete(SecretNames.UnattendedVaultKey);
 
 // ---- backups (M1-14) ----
 
@@ -324,7 +359,13 @@ async function backupStatus(): Promise<BackupStatus> {
   };
 }
 
+/** The app's state, once an unattended unlock under way has finished. */
 async function state(): Promise<AppState> {
+  await unattended;
+  return stateNow();
+}
+
+async function stateNow(): Promise<AppState> {
   if (keychainProblem) return { stage: "no-keychain", message: keychainProblem };
   const c = await config.load();
   const creds = await credentials();
@@ -335,7 +376,14 @@ async function state(): Promise<AppState> {
     configured = true;
   }
   const vault = await core.call("status");
-  if (vault) return { stage: "unlocked", bucket, region, vault };
+  if (vault)
+    return {
+      stage: "unlocked",
+      bucket,
+      region,
+      vault,
+      unattended: await secrets.has(SecretNames.UnattendedVaultKey),
+    };
   try {
     if (await core.call("hasVault")) return { stage: "unlock", bucket, region };
     return { stage: "create", bucket, region, vanished: c.storage.seen !== undefined };
@@ -372,6 +420,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     const sc = storageConfig(p.bucket, p.region, creds);
     await core.call("probe", sc);
     await secrets.set(SecretNames.AwsCredentials, Buffer.from(JSON.stringify(creds)));
+    await forgetVaultKey();
     await updateConfig((c) => ({
       ...withoutRunTimes(c),
       storage: { bucket: p.bucket, region: p.region },
@@ -388,6 +437,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     await core.call("configure", null);
     configured = false;
     await secrets.delete(SecretNames.AwsCredentials);
+    await forgetVaultKey();
     await updateConfig((c) => {
       const { storage: _gone, ...rest } = withoutRunTimes(c);
       void _gone;
@@ -401,6 +451,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   async createVault(passphrase) {
     // The user was warned if this replaces a vault this computer knew (state's `vanished`).
     replacing = (await config.load()).storage?.seen?.vaultId ?? "";
+    await forgetVaultKey();
     try {
       const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
       // A new vault: its first backup is due now, whenever the last one went.
@@ -464,6 +515,23 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   },
 
   backupStatus,
+
+  async setUnattended(on) {
+    if (!on) {
+      await forgetVaultKey();
+      return state();
+    }
+    // Only where the OS keychain really protects it: never Linux's hard-coded "basic_text" key.
+    const problem = await SafeStorageSecretStore.problem();
+    if (problem) throw new Error(problem);
+    const key = await core.call("exportVaultKey");
+    try {
+      await secrets.set(SecretNames.UnattendedVaultKey, key);
+    } finally {
+      key.fill(0);
+    }
+    return state();
+  },
 
   async setSchedule(schedule) {
     const s = needScheduler();
@@ -576,8 +644,12 @@ else {
     // Runs that came due during the sleep start now (they find the vault locked, and wait for it).
     powerMonitor.on("resume", () => {
       void core.call("wake").catch(() => {});
+      unlockUnattended();
       scheduler?.poke();
     });
+    powerMonitor.on("unlock-screen", unlockUnattended);
+    // Without asking (if the user chose it), the vault opens now, and a waiting run with it.
+    unlockUnattended();
     createWindow();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
