@@ -193,6 +193,42 @@ describe("changePassphrase", () => {
     expect(hex(reopened.body.devices[0]!.id)).toBe(hex(deviceId));
   });
 
+  it("refresh() reads vault.json only when it changed, with every check", async () => {
+    const { store, vault } = await newVault();
+    let gets = 0;
+    const counting = new Proxy(store, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop) as unknown;
+        if (prop === "get") gets++;
+        return typeof v === "function" ? (v as () => unknown).bind(target) : v;
+      },
+    });
+    const watched = await (await openVault(counting)).unlockWithPassphrase(PASS);
+    gets = 0;
+    expect(await watched.refresh()).toBe(false);
+    expect(gets).toBe(0);
+    await vault.updateBody((b) => {
+      b.devices.push({
+        id: Buffer.alloc(16, 9),
+        name: "Phone",
+        pub: Buffer.alloc(32, 1),
+        added: 1,
+      });
+    });
+    expect(await watched.refresh()).toBe(true);
+    expect(watched.body.devices.map((d) => d.name)).toEqual(["Phone"]);
+    expect(watched.anchor).toEqual(vault.anchor);
+    // An older copy put back is refused, as at unlock (spec §7.5).
+    const old = await store.get("vault.json");
+    await vault.updateBody((b) => {
+      b.devices[0]!.name = "Phone 2";
+    });
+    expect(await watched.refresh()).toBe(true);
+    const current = await store.get("vault.json");
+    await store.putIfMatch("vault.json", old.body, current.etag);
+    await expect(watched.refresh()).rejects.toThrow(/old copy/);
+  });
+
   it("gives up with ConflictError if every attempt loses to another device", async () => {
     const { store } = await newVault();
     const other = await (await openVault(store)).unlockWithPassphrase(PASS);

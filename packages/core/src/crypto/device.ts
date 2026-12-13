@@ -1,5 +1,8 @@
 import sodium from "sodium-native";
-import { SecretKey } from "./secret.js";
+import { randomBytes, SecretKey } from "./secret.js";
+
+/** A new device ID: 16 random bytes, its key in the vault's device list (spec §7.3). */
+export const newDeviceId = (): Buffer => randomBytes(16);
 
 /** This device's X25519 key pair, for LAN pairing and peer authentication (design doc, Sync). */
 export interface DeviceKeyPair {

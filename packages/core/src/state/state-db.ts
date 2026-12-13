@@ -541,11 +541,20 @@ export class StateDb {
     });
   }
 
-  /** Forgets every chunk stored in these packs, for example because they no longer exist. */
+  /**
+   * Forgets every chunk stored in these packs, for example because they no longer exist. Any
+   * folder's stored tree may name one of them somewhere below it, so every folder's stored tree
+   * is forgotten too, and each is walked again before it's reused.
+   */
   forgetPacks(packs: Iterable<Uint8Array>): void {
     const del = this.#stmt("DELETE FROM chunks WHERE pack = ?");
     this.transaction(() => {
-      for (const p of packs) del.run(p);
+      let any = false;
+      for (const p of packs) {
+        del.run(p);
+        any = true;
+      }
+      if (any) this.#stmt("UPDATE files SET tree = NULL WHERE tree IS NOT NULL").run();
     });
   }
 
