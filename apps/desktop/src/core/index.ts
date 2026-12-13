@@ -183,8 +183,13 @@ export const wakeEvents = new EventTarget();
  */
 async function backup(): Promise<BackupOutcome> {
   if (running) throw new Error("a backup is already running");
-  if (!vault || vault.locked || !state || !stateDir || !deviceId) return { outcome: "locked" };
+  if (!vault || vault.locked) return { outcome: "locked" };
   const v = vault;
+  if (!stateDir) throw new Error("no state folder was given");
+  // Opening it may have failed at unlock (it never stands in the way of that): try again.
+  if (!state) openState(v);
+  if (!state) throw new Error("the state database couldn't be opened (see the log)");
+  if (!deviceId) throw new Error("this computer isn't registered with the vault yet");
   const db = state;
   const roots = db.listRoots();
   if (roots.length === 0) return { outcome: "nothing" };

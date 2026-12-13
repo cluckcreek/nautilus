@@ -166,7 +166,7 @@ describe("Scheduler", () => {
   });
 
   it("triggers queued behind a run that found the vault locked wait with it", async () => {
-    const { s, time, runs } = setup({
+    const { s, runs } = setup({
       lastRun: 1_000_000_000_000,
       lastFullScan: 1_000_000_000_000,
     });
@@ -176,7 +176,54 @@ describe("Scheduler", () => {
     await runs[0]!.finish("locked");
     expect(runs).toHaveLength(1);
     expect(s.status().waitingForUnlock).toEqual({ full: true, reason: "manual" });
-    void time;
+  });
+
+  it("a run cut short by a lock goes again if the vault was unlocked before it wound down", async () => {
+    const { s, time, runs } = setup();
+    s.start();
+    await time.advance(0);
+    s.unlocked(); // the user unlocked again while the aborted run was still finishing
+    await runs[0]!.finish("locked");
+    expect(runs).toHaveLength(2);
+    expect(s.status().waitingForUnlock).toBeNull();
+    // Without that unlock it waits.
+    await runs[1]!.finish("locked");
+    expect(runs).toHaveLength(2);
+    expect(s.status().waitingForUnlock).not.toBeNull();
+  });
+
+  it("a cancelled run counts as a run, but not as a full scan", async () => {
+    const { s, time, runs, finished } = setup();
+    s.start();
+    await time.advance(0);
+    await runs[0]!.finish("cancelled");
+    expect(finished[0]).toMatchObject({ outcome: "cancelled", times: { lastRun: time.now } });
+    expect(finished[0]!.times).not.toHaveProperty("lastFullScan");
+    expect(s.status().next).toBe(time.now + HOUR);
+  });
+
+  it("after stop, a queued run doesn't start and the cut-short run isn't recorded", async () => {
+    const { s, time, runs, finished } = setup();
+    s.start();
+    await time.advance(0);
+    s.backupNow();
+    s.stop();
+    await runs[0]!.finish(new Error("the core process stopped"));
+    expect(runs).toHaveLength(1);
+    expect(finished).toHaveLength(0);
+    s.backupNow();
+    s.unlocked();
+    expect(runs).toHaveLength(1);
+  });
+
+  it("reset makes the next run due now, as a full scan", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs } = setup({ lastRun: t0, lastFullScan: t0 });
+    s.start();
+    s.reset();
+    expect(s.status()).toMatchObject({ next: t0, lastRun: null });
+    await time.advance(0);
+    expect(runs[0]!.req.full).toBe(true);
   });
 
   it("a failed run counts as a run: the next is an interval later, not at once", async () => {

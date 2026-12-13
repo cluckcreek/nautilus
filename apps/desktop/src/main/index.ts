@@ -237,6 +237,14 @@ function updateConfig(f: (c: Config) => Config): Promise<void> {
   return run;
 }
 
+/** The config without the backup run times, which belong to the vault they were for. */
+function withoutRunTimes(c: Config): Config {
+  const { lastRun: _r, lastFullScan: _f, ...rest } = c;
+  void _r;
+  void _f;
+  return rest;
+}
+
 async function runBackup(full: boolean): Promise<RunOutcome> {
   const r = await core.call("backup", { full });
   return r.outcome;
@@ -326,10 +334,11 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     const sc = storageConfig(p.bucket, p.region, creds);
     await core.call("probe", sc);
     await secrets.set(SecretNames.AwsCredentials, Buffer.from(JSON.stringify(creds)));
-    await config.save({
-      ...(await config.load()),
+    await updateConfig((c) => ({
+      ...withoutRunTimes(c),
       storage: { bucket: p.bucket, region: p.region },
-    });
+    }));
+    scheduler?.reset();
     await core.call("configure", sc);
     configured = true;
     return state();
@@ -340,9 +349,12 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     await core.call("configure", null);
     configured = false;
     await secrets.delete(SecretNames.AwsCredentials);
-    const { storage: _gone, ...rest } = await config.load();
-    void _gone;
-    await config.save(rest);
+    await updateConfig((c) => {
+      const { storage: _gone, ...rest } = withoutRunTimes(c);
+      void _gone;
+      return rest;
+    });
+    scheduler?.reset();
     return state();
   },
 
@@ -351,6 +363,9 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     replacing = (await config.load()).storage?.seen?.vaultId ?? "";
     try {
       const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
+      // A new vault: its first backup is due now, whenever the last one went.
+      await updateConfig(withoutRunTimes).catch(() => {});
+      scheduler?.reset();
       scheduler?.unlocked();
       return { recoveryWords: r.recoveryWords, state: await state() };
     } finally {

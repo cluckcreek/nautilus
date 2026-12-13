@@ -8,12 +8,10 @@
  * `onFinished` persists the times.
  */
 
-export interface ScheduleSettings {
-  /** Minutes between scheduled runs. */
-  intervalMinutes: number;
-  /** A run that walks every folder, rather than only what the watcher reported, at least this often. */
-  fullScanHours: number;
-}
+import type { Schedule } from "../shared/api.js";
+
+/** Minutes between scheduled runs, and a full rescan at least every so many hours. */
+export type ScheduleSettings = Schedule;
 
 export const DEFAULT_SCHEDULE: ScheduleSettings = { intervalMinutes: 60, fullScanHours: 24 };
 
@@ -87,6 +85,8 @@ export class Scheduler {
   #timer: unknown = null;
   #next: number | null = null;
   #started = false;
+  /** The vault was unlocked while the current run went: if it ends "locked", it runs again. */
+  #unlockedDuringRun = false;
   /** The run in progress, for tests and for a clean stop. */
   #current: Promise<void> | null = null;
 
@@ -107,10 +107,24 @@ export class Scheduler {
     this.#arm();
   }
 
-  /** Stops the schedule. A run in progress finishes (the core cancels it when the vault locks). */
+  /**
+   * Stops the schedule (on quit). Nothing more starts, and a run in progress isn't recorded: it
+   * was cut short, and the next start resumes it (M1-10).
+   */
   stop(): void {
     this.#started = false;
+    this.#queued = null;
+    this.#waiting = null;
     this.#disarm();
+  }
+
+  /**
+   * Forgets when runs last went (another bucket or vault): the next is due now, as a full scan.
+   */
+  reset(): void {
+    this.#lastRun = this.#lastFullScan = null;
+    this.#lastOutcome = this.#lastError = null;
+    if (this.#started && !this.#running) this.#arm();
   }
 
   /** "Back up now". */
@@ -120,6 +134,7 @@ export class Scheduler {
 
   /** Asks for a run: now if none is going, else once the current one ends. */
   trigger(r: RunRequest): void {
+    if (!this.#started) return;
     if (this.#running) {
       this.#queued = merge(this.#queued, r);
       return;
@@ -129,8 +144,8 @@ export class Scheduler {
 
   /** The vault was unlocked: a run that was waiting for it starts. */
   unlocked(): void {
-    const w = this.#waiting;
-    if (w && !this.#running) this.#begin(w);
+    if (this.#running) this.#unlockedDuringRun = true;
+    else if (this.#waiting && this.#started) this.#begin(this.#waiting);
   }
 
   /**
@@ -204,6 +219,7 @@ export class Scheduler {
   #begin(r: RunRequest): void {
     this.#disarm();
     this.#waiting = null;
+    this.#unlockedDuringRun = false;
     this.#running = { ...r, full: r.full || this.#fullDue(this.#now) };
     const req = this.#running;
     this.#current = this.#go(req).finally(() => (this.#current = null));
@@ -219,10 +235,15 @@ export class Scheduler {
       error = e instanceof Error ? e.message : String(e);
     }
     this.#running = null;
+    // Stopped (quitting): the run was cut short, not finished.
+    if (!this.#started) return;
     if (outcome === "locked") {
-      // Nothing ran: it waits for the vault, with whatever else asked meanwhile.
-      this.#waiting = merge(this.#queued, r);
+      // Nothing ran (or a lock cut it short): it waits for the vault, with whatever else asked
+      // meanwhile. If the vault was unlocked again before it wound down, it goes again now.
+      const again = merge(this.#queued, r);
       this.#queued = null;
+      if (this.#unlockedDuringRun) return this.#begin(again);
+      this.#waiting = again;
     } else {
       this.#lastOutcome = outcome;
       this.#lastError = error;
