@@ -162,6 +162,9 @@ const CHECKED_KEY = "checkedAt";
 const REBUILT_KEY = "rebuiltAt";
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const ID = 32;
+const SLASH = Buffer.from("/");
+/** The byte after "/": `x0` sorts after every `x/…`. */
+const ZERO = Buffer.from("0");
 
 const joinIds = (ids: readonly Uint8Array[]): Buffer => Buffer.concat(ids.map((i) => checkId(i)));
 function splitIds(b: Uint8Array): Uint8Array[] {
@@ -450,6 +453,58 @@ export class StateDb {
     const s = this.#db.prepare("SELECT * FROM files WHERE root_id = ? ORDER BY path");
     s.setReadBigInts(true);
     for (const r of s.iterate(rootId)) yield fileFromRow(r as Row);
+  }
+
+  /**
+   * The file states directly inside the directory `dir` (relative path bytes, empty for the root),
+   * in path byte order. One indexed seek per child: deeper rows are skipped over, not read.
+   */
+  children(rootId: number, dir: Uint8Array): FileState[] {
+    const prefix = dir.length === 0 ? Buffer.alloc(0) : Buffer.concat([dir, SLASH]);
+    // Everything under the prefix sorts below the prefix with its last byte raised by one.
+    const end = dir.length === 0 ? null : Buffer.concat([dir, ZERO]);
+    const first = this.#stmt(
+      end
+        ? "SELECT * FROM files WHERE root_id = ? AND path >= ? AND path < ? ORDER BY path LIMIT 1"
+        : "SELECT * FROM files WHERE root_id = ? AND path >= ? ORDER BY path LIMIT 1",
+    );
+    const after = this.#stmt(
+      end
+        ? "SELECT * FROM files WHERE root_id = ? AND path > ? AND path < ? ORDER BY path LIMIT 1"
+        : "SELECT * FROM files WHERE root_id = ? AND path > ? ORDER BY path LIMIT 1",
+    );
+    const out: FileState[] = [];
+    let q = first;
+    let lo: Uint8Array = prefix;
+    for (;;) {
+      const r = (end ? q.get(rootId, lo, end) : q.get(rootId, lo)) as Row | undefined;
+      if (!r) return out;
+      const path = Buffer.from(bytes(r.path));
+      const slash = path.indexOf(0x2f, prefix.length);
+      if (slash === -1) {
+        // A child; next comes the first row after it (its own subtree, then its siblings).
+        out.push(fileFromRow(r));
+        q = after;
+        lo = path;
+      } else {
+        // A row inside a child folder: skip that child's whole subtree.
+        q = first;
+        lo = Buffer.concat([path.subarray(0, slash), ZERO]);
+      }
+    }
+  }
+
+  /** Deletes the state of `path` and of everything under it. */
+  deleteSubtree(rootId: number, path: Uint8Array): void {
+    const p = Buffer.from(path);
+    this.transaction(() => {
+      this.deleteFile(rootId, p);
+      this.#stmt("DELETE FROM files WHERE root_id = ? AND path >= ? AND path < ?").run(
+        rootId,
+        Buffer.concat([p, SLASH]),
+        Buffer.concat([p, ZERO]),
+      );
+    });
   }
 
   /** The file states under a root with this OS file identity: how a rename keeps its file ID. */
