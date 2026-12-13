@@ -1,5 +1,5 @@
 import { subscribe as parcelSubscribe } from "@parcel/watcher";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -33,7 +33,16 @@ function fakeWatch() {
   return { subscribe, emit, subs, failing };
 }
 
-function setup(o: { maxPaths?: number; ignore?: string[] } = {}) {
+function setup(
+  o: {
+    maxPaths?: number;
+    ignore?: string[];
+    platform?: NodeJS.Platform;
+    dirs?: Set<string>;
+    identity?: Map<string, string>;
+  } = {},
+) {
+  let now = 1_000_000;
   const w = fakeWatch();
   const timers: { f: () => void; ms: number }[] = [];
   let batches = 0;
@@ -45,12 +54,16 @@ function setup(o: { maxPaths?: number; ignore?: string[] } = {}) {
     ...(o.maxPaths !== undefined ? { maxPaths: o.maxPaths } : {}),
     setTimer: (f, ms) => (timers.push({ f, ms }), timers.length),
     clearTimer: () => {},
+    now: () => now,
+    ...(o.platform ? { platform: o.platform } : {}),
+    isDir: (p) => o.dirs?.has(p) ?? false,
+    identity: (p) => o.identity?.get(p) ?? "same",
   });
   const fire = () => {
     const t = timers.shift();
     t?.f();
   };
-  return { cw, w, timers, fire, batches: () => batches };
+  return { cw, w, timers, fire, batches: () => batches, wait: (ms: number) => (now += ms) };
 }
 
 const A = { id: 1, path: Buffer.from(DOCS) };
@@ -111,22 +124,6 @@ describe("ChangeWatcher", () => {
     expect(text(cw.take().changed)).toEqual(new Map([[3, ["apple"]]]));
   });
 
-  it("falls back to a full scan after an error, a change to the root, or too many paths", async () => {
-    const { cw, w } = setup({ maxPaths: 3 });
-    await cw.watch([A, B]);
-    cw.take();
-    w.emit(DOCS, new Error("Events were dropped"));
-    w.emit(PICS, [["update", PICS]]);
-    expect(cw.take().changed.size).toBe(0);
-
-    w.emit(
-      DOCS,
-      ["1", "2", "3", "4"].map((n) => ["create", at(DOCS, n)] as [WatchEvent["type"], string]),
-    );
-    w.emit(PICS, [["create", at(PICS, "..hidden")]]); // a name, not the parent
-    expect(text(cw.take().changed)).toEqual(new Map([[2, ["..hidden"]]]));
-  });
-
   it("keeps what's above a name a string couldn't hold", async () => {
     const { cw, w } = setup();
     await cw.watch([A]);
@@ -161,8 +158,90 @@ describe("ChangeWatcher", () => {
     expect(text(cw.take().changed).get(1)).toEqual(["a", "b"]);
   });
 
-  it("a root that fails to watch is tried again, and scanned in full meanwhile", async () => {
-    const { cw, w } = setup();
+  it("drops a watch after an error, walks the root whole, and watches it again", async () => {
+    const { cw, w, timers } = setup();
+    await cw.watch([A]);
+    cw.take();
+    w.emit(DOCS, new Error("Events were dropped"));
+    expect(cw.watching(1)).toBe(false);
+    expect(w.subs.size).toBe(0);
+    expect(timers).toHaveLength(1); // a run is due
+    expect(cw.take().changed.size).toBe(0); // and it walks everything
+    await cw.watch([A]); // after the run
+    expect(cw.watching(1)).toBe(true);
+    expect(cw.take().changed.size).toBe(0); // the new watch can't vouch for the gap
+    expect(cw.take().changed.size).toBe(1);
+  });
+
+  it("drops a watch when the root itself changes, or is replaced under it", async () => {
+    const identity = new Map([[DOCS, "dev:1"]]);
+    const { cw, w } = setup({ identity });
+    await cw.watch([A, B]);
+    cw.take();
+    w.emit(PICS, [["delete", PICS]]);
+    expect(cw.watching(2)).toBe(false);
+    identity.set(DOCS, "dev:2"); // deleted and made again, or another volume mounted there
+    const t = cw.take();
+    expect(cw.watching(1)).toBe(false);
+    expect(t.changed.size).toBe(0);
+  });
+
+  it("too many paths, or a name that can't be represented, mean a full scan", async () => {
+    const { cw, w } = setup({ maxPaths: 3 });
+    await cw.watch([A, B]);
+    cw.take();
+    w.emit(
+      DOCS,
+      ["1", "2", "3", "4"].map((n) => ["create", at(DOCS, n)] as [WatchEvent["type"], string]),
+    );
+    w.emit(PICS, [["create", at(PICS, "..hidden")]]); // a name, not the parent
+    expect(text(cw.take().changed)).toEqual(new Map([[2, ["..hidden"]]]));
+  });
+
+  it("on Windows, cuts a path at a short name (LONGFO~1)", async () => {
+    const { cw, w } = setup({ platform: "win32" });
+    await cw.watch([A]);
+    cw.take();
+    w.emit(DOCS, [["update", at(DOCS, "a/LONGFO~1/x.txt")]]);
+    expect(text(cw.take().changed)).toEqual(new Map([[1, ["a"]]]));
+  });
+
+  it("on Linux, watches a root again after a folder comes into it", async () => {
+    const dirs = new Set([at(DOCS, "proj")]);
+    const { cw, w } = setup({ platform: "linux", dirs });
+    await cw.watch([A]);
+    cw.take();
+    const first = w.subs.get(DOCS);
+    w.emit(DOCS, [
+      ["create", at(DOCS, "proj")],
+      ["create", at(DOCS, "file.txt")],
+    ]);
+    // The run that takes it walks the new folder...
+    expect(text(cw.take().changed)).toEqual(new Map([[1, ["file.txt", "proj"]]]));
+    // ...and then the watch starts again, so folders inside it are watched too.
+    await cw.watch([A]);
+    expect(w.subs.get(DOCS)).not.toBe(first);
+    expect(cw.take().changed.size).toBe(0);
+  });
+
+  it("changes to excluded entries don't count", async () => {
+    const rule = (name: string, dirOnly: boolean) => ({
+      test: (_rel: string, n: string, isDir: boolean) => n === name && (!dirOnly || isDir),
+    });
+    const { cw, w, timers } = setup();
+    await cw.watch([{ ...A, excludes: [rule("node_modules", true), rule(".DS_Store", false)] }]);
+    cw.take();
+    w.emit(DOCS, [
+      ["update", at(DOCS, "app/node_modules/x/index.js")],
+      ["create", at(DOCS, "a/.DS_Store")],
+    ]);
+    expect(timers).toHaveLength(0);
+    w.emit(DOCS, [["update", at(DOCS, "app/node_modules")]]); // a file of that name
+    expect(text(cw.take().changed)).toEqual(new Map([[1, ["app/node_modules"]]]));
+  });
+
+  it("a root that fails to watch is scanned in full, and tried again after a growing wait", async () => {
+    const { cw, w, wait } = setup();
     w.failing.add(DOCS);
     await cw.watch([A]);
     expect(cw.watching(1)).toBe(false);
@@ -170,9 +249,60 @@ describe("ChangeWatcher", () => {
     expect(cw.take().changed.size).toBe(0);
     w.failing.clear();
     await cw.watch([A]);
+    expect(cw.watching(1)).toBe(false); // not yet
+    wait(60_000);
+    await cw.watch([A]);
     expect(cw.watching(1)).toBe(true);
-    cw.take();
-    expect(cw.take().changed.size).toBe(1);
+  });
+
+  it("overlapping watch calls subscribe once", async () => {
+    const w = fakeWatch();
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const cw = new ChangeWatcher({
+      subscribe: async (dir, fn, opts) => {
+        calls++;
+        await gate;
+        return w.subscribe(dir, fn, opts);
+      },
+      onBatch: () => {},
+      ignore: [],
+      identity: () => "same",
+    });
+    const one = cw.watch([A]);
+    const two = cw.watch([A]);
+    release();
+    await Promise.all([one, two]);
+    expect(calls).toBe(1);
+  });
+
+  it("a watch begun before stop doesn't outlive it", async () => {
+    const w = fakeWatch();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const cw = new ChangeWatcher({
+      subscribe: async (dir, fn, opts) => {
+        await gate;
+        return w.subscribe(dir, fn, opts);
+      },
+      onBatch: () => {},
+      ignore: [],
+    });
+    const p = cw.watch([A, B]);
+    await cw.stop();
+    release();
+    await p;
+    expect(w.subs.size).toBe(0);
+    expect(cw.watching(1) || cw.watching(2)).toBe(false);
+  });
+
+  it("a root ID given to another folder is another root", async () => {
+    const { cw, w } = setup();
+    await cw.watch([A]);
+    await cw.watch([{ id: 1, path: Buffer.from(PICS) }]);
+    expect([...w.subs.keys()]).toEqual([PICS]);
+    expect(cw.take().changed.size).toBe(0);
   });
 
   it("follows the list of roots, and stop forgets everything", async () => {
@@ -223,4 +353,76 @@ describe("ChangeWatcher with @parcel/watcher", () => {
       await cw.stop();
     }
   }, 20_000);
+
+  it.runIf(process.platform === "linux")(
+    "Linux: a folder tree moved in is watched in full once the watch starts again",
+    async () => {
+      dir = realpathSync(mkdtempSync(join(tmpdir(), "nt-watch-")));
+      const root = join(dir, "root");
+      const outsideTree = join(dir, "proj");
+      mkdirSync(root);
+      mkdirSync(join(outsideTree, "sub", "deep"), { recursive: true });
+      let batches = 0;
+      const cw = new ChangeWatcher({
+        subscribe: parcelSubscribe,
+        onBatch: () => batches++,
+        ignore: [],
+        debounceMs: 100,
+      });
+      const settle = () => new Promise((r) => setTimeout(r, 400));
+      try {
+        const roots = [{ id: 1, path: Buffer.from(root) }];
+        await cw.watch(roots);
+        cw.take();
+        renameSync(outsideTree, join(root, "proj"));
+        await settle();
+        expect(text(cw.take().changed).get(1)).toEqual(["proj"]);
+        await cw.watch(roots); // after that run: the watch starts again
+        expect(cw.take().changed.size).toBe(0); // which needs one full scan
+        writeFileSync(join(root, "proj", "sub", "deep", "g.txt"), "x");
+        await settle();
+        expect(text(cw.take().changed).get(1)).toContain("proj/sub/deep/g.txt");
+      } finally {
+        await cw.stop();
+      }
+    },
+    20_000,
+  );
+
+  // Windows won't delete a folder that is being watched.
+  it.skipIf(process.platform === "win32")(
+    "a root deleted and made again is dropped, then watched afresh",
+    async () => {
+      dir = realpathSync(mkdtempSync(join(tmpdir(), "nt-watch-")));
+      const root = join(dir, "root");
+      mkdirSync(root);
+      const cw = new ChangeWatcher({
+        subscribe: parcelSubscribe,
+        onBatch: () => {},
+        ignore: [],
+        debounceMs: 100,
+      });
+      const settle = () => new Promise((r) => setTimeout(r, 400));
+      try {
+        const roots = [{ id: 1, path: Buffer.from(root) }];
+        await cw.watch(roots);
+        cw.take();
+        rmSync(root, { recursive: true });
+        mkdirSync(join(root, "sub"), { recursive: true });
+        await settle();
+        // Either an event for the root itself or its new identity says the watch is stale.
+        expect(cw.take().changed.size).toBe(0);
+        expect(cw.watching(1)).toBe(false);
+        await cw.watch(roots);
+        expect(cw.watching(1)).toBe(true);
+        cw.take();
+        writeFileSync(join(root, "sub", "f.txt"), "x");
+        await settle();
+        expect(text(cw.take().changed).get(1)).toContain("sub/f.txt");
+      } finally {
+        await cw.stop();
+      }
+    },
+    20_000,
+  );
 });

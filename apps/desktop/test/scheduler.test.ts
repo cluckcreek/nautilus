@@ -285,4 +285,56 @@ describe("Scheduler", () => {
     await time.advance(HOUR);
     expect(runs).toHaveLength(1);
   });
+
+  it("a run for changes alone waits out the gap after the last run; others don't", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs } = setup({ lastRun: t0, lastFullScan: t0, changesGapMs: 5 * MIN });
+    s.start();
+    s.trigger({ full: false, reason: "changes" });
+    expect(runs).toHaveLength(0);
+    expect(s.status().queued).toEqual({ full: false, reason: "changes" });
+    await time.advance(5 * MIN);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.req).toEqual({ full: false, reason: "changes" });
+    await runs[0]!.finish("done");
+
+    // Changes again: held; then Back up now takes them along at once.
+    s.trigger({ full: false, reason: "changes" });
+    expect(runs).toHaveLength(1);
+    s.backupNow();
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.req.reason).toBe("manual");
+    await runs[1]!.finish("done");
+    await time.advance(10 * MIN);
+    expect(runs).toHaveLength(2); // the held changes went with it
+  });
+
+  it("changes that came during a run wait out the gap after it", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs } = setup({
+      lastRun: t0 - HOUR,
+      lastFullScan: t0,
+      changesGapMs: 5 * MIN,
+    });
+    s.start();
+    s.trigger({ full: false, reason: "changes" });
+    expect(runs).toHaveLength(1);
+    s.trigger({ full: false, reason: "changes" });
+    await time.advance(MIN);
+    await runs[0]!.finish("done");
+    expect(runs).toHaveLength(1);
+    await time.advance(5 * MIN);
+    expect(runs).toHaveLength(2);
+  });
+
+  it("a scheduled run and changes merge into a scheduled run (which walks everything)", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, runs } = setup({ lastRun: t0, lastFullScan: t0 });
+    s.start();
+    s.backupNow();
+    s.trigger({ full: false, reason: "changes" });
+    s.trigger({ full: false, reason: "schedule" });
+    await runs[0]!.finish("done");
+    expect(runs[1]!.req).toEqual({ full: false, reason: "schedule" });
+  });
 });

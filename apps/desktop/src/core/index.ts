@@ -10,6 +10,9 @@ import {
   createVault,
   openVault,
   randomBytes,
+  compileExclude,
+  DEFAULT_EXCLUDES,
+  defaultExcludedPaths,
   rebuildState,
   RollbackError,
   runBackup,
@@ -22,6 +25,7 @@ import {
 } from "@nautilus/core";
 import { subscribe } from "@parcel/watcher";
 import { mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { VaultInfo } from "../shared/api.js";
 import type {
@@ -44,9 +48,12 @@ const stateDir = process.argv
   .find((a) => a.startsWith("--state-dir="))
   ?.slice("--state-dir=".length);
 /** How long the watcher gathers changes before asking for a run. Main passes it in tests only. */
-const debounceMs = Number(
-  process.argv.find((a) => a.startsWith("--watch-debounce-ms="))?.slice(19) ?? DEFAULT_DEBOUNCE_MS,
+const DEBOUNCE_ARG = "--watch-debounce-ms=";
+const debounceArg = Number(
+  process.argv.find((a) => a.startsWith(DEBOUNCE_ARG))?.slice(DEBOUNCE_ARG.length),
 );
+const debounceMs =
+  Number.isFinite(debounceArg) && debounceArg >= 0 ? debounceArg : DEFAULT_DEBOUNCE_MS;
 
 /**
  * Watches the roots while the vault is open (M1-15). A batch of changes tells main, whose
@@ -55,17 +62,28 @@ const debounceMs = Number(
 const watcher = new ChangeWatcher({
   subscribe,
   onBatch: () => process.parentPort.postMessage({ event: "changes" } satisfies CoreEvent),
-  // Backups write the app's own folder: its changes must not start more backups.
-  ignore: stateDir ? [dirname(stateDir)] : [],
+  // Backups write the app's own folder: its changes must not start more backups. OS caches change
+  // all the time and are never backed up either.
+  ignore: [
+    ...(stateDir ? [dirname(stateDir)] : []),
+    ...defaultExcludedPaths(homedir(), process.platform),
+  ],
   debounceMs,
   onError: (dir, e) => console.warn(`watching ${dir}: ${e.message}`),
 });
 
-/** Watches the open vault's roots, as the state database lists them now. */
+/** Watches the open vault's roots, as the state database lists them now, with their excludes. */
 function watchRoots(): void {
   if (!state) return;
+  const db = state;
+  const ignoreCase = process.platform === "win32" || process.platform === "darwin";
+  const rules = (patterns: readonly string[]) =>
+    patterns.flatMap((p) => compileExclude(p, { ignoreCase }) ?? []);
+  const common = rules([...DEFAULT_EXCLUDES, ...db.listExcludes(null)]);
   void watcher
-    .watch(state.listRoots())
+    .watch(
+      db.listRoots().map((r) => ({ ...r, excludes: [...common, ...rules(db.listExcludes(r.id))] })),
+    )
     .catch((e: unknown) => console.warn(`watching the roots failed: ${(e as Error).message}`));
 }
 

@@ -53,6 +53,8 @@ const testEnv = {
   fastKdf: dev && process.env.NAUTILUS_TEST_FAST_KDF === "1",
   /** How long the watcher gathers changes before a run (default 30 s). */
   watchDebounceMs: dev ? process.env.NAUTILUS_TEST_WATCH_DEBOUNCE_MS : undefined,
+  /** Least time between a run and one asked for by changes alone (default 5 minutes). */
+  changesGapMs: dev ? Number(process.env.NAUTILUS_TEST_CHANGES_GAP_MS ?? NaN) : NaN,
 };
 if (testEnv.userData) app.setPath("userData", testEnv.userData);
 
@@ -267,7 +269,10 @@ async function startScheduler(): Promise<void> {
     settings: c.schedule ?? DEFAULT_SCHEDULE,
     ...(c.lastRun !== undefined ? { lastRun: c.lastRun } : {}),
     ...(c.lastFullScan !== undefined ? { lastFullScan: c.lastFullScan } : {}),
-    run: (r) => runBackup(r.full),
+    // Only a run that changes alone asked for walks just what the watcher saw (M1-15): the rest
+    // walk everything, so anything a watch missed is caught by the next scheduled run.
+    run: (r) => runBackup(r.full || r.reason !== "changes"),
+    ...(Number.isFinite(testEnv.changesGapMs) ? { changesGapMs: testEnv.changesGapMs } : {}),
     onFinished: (_r, _outcome, times) =>
       void updateConfig((c) => ({ ...c, ...times })).catch((e: unknown) =>
         console.warn(`saving the backup times failed: ${(e as Error).message}`),

@@ -1,16 +1,23 @@
 /**
- * Watches the backup roots for changes (M1-15), so a run only walks the folders that changed
- * (runBackup's `changed`) and starts soon after a change rather than at the next hourly run.
+ * Watches the backup roots for changes (M1-15), so a backup starts soon after a change and walks
+ * only the folders that changed (runBackup's `changed`).
  *
  * Events are gathered per root as paths relative to it. The first event of a batch starts a timer
  * (30 s by default); when it fires, `onBatch` asks for a run. A run takes what was gathered, and
  * gives it back if it fails.
  *
- * A root gets a full scan (it is left out of `changed`) whenever what was gathered can't be
- * trusted: until its watch has been running since the last full scan, after a watcher error or
- * dropped events, when the root itself changes, when a path can't be named in bytes, or when too
- * many paths pile up.
+ * Only runs the watcher asked for are narrowed this way: scheduled runs walk everything (main
+ * decides), so whatever a watch can miss is caught within the hour: Linux drops events when its
+ * queue overflows without saying so, network file systems don't report other machines' changes,
+ * and a folder past the inotify watch limit goes unwatched.
+ *
+ * A root gets a full scan (it is left out of `changed`) whenever its watch can't vouch for it:
+ * until the watch has run since the root's last full scan; after a watcher error (the watch is
+ * dropped and started again); when the root itself changes or is replaced; when a name can't be
+ * represented; and when too many paths pile up. On Linux a folder created or moved into a root is
+ * watched only at its top, so the root's watch is started again after the run that takes it.
  */
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 
 /** What @parcel/watcher's subscribe gives, narrowed to what's used here. */
@@ -24,25 +31,37 @@ export type Subscribe = (
   opts: { ignore?: string[] },
 ) => Promise<{ unsubscribe(): Promise<void> }>;
 
+/** An exclude rule, as runBackup's scanner applies it (core's compileExclude). */
+export interface ExcludeTest {
+  test(relPath: string, name: string, isDir: boolean): boolean;
+}
+
 export interface WatchRoot {
   id: number;
   /** The root's path as stored: bytes. */
   path: Uint8Array;
+  /** Its exclude rules: changes to what they exclude don't count. */
+  excludes?: readonly ExcludeTest[];
 }
 
 export interface ChangeWatcherOptions {
   subscribe: Subscribe;
   /** Called once per batch of changes, when the batch's window ends. */
   onBatch: () => void;
-  /** Absolute folders whose changes don't count (the app's own data folder). */
+  /** Absolute folders whose changes don't count (the app's own data folder, OS caches). */
   ignore: readonly string[];
   /** How long a batch gathers events. Default 30 s. */
   debounceMs?: number;
   /** Most changed paths kept for one root; past that, it gets a full scan. */
   maxPaths?: number;
+  platform?: NodeJS.Platform;
   onError?: (rootPath: string, e: Error) => void;
+  now?: () => number;
   setTimer?: (f: () => void, ms: number) => unknown;
   clearTimer?: (t: unknown) => void;
+  /** For tests: whether a path is a folder, and a folder's identity. */
+  isDir?: (path: string) => boolean;
+  identity?: (path: string) => string | null;
 }
 
 /** What a run takes: per root it may narrow, the changed subtrees. Roots not in it get a full scan. */
@@ -54,11 +73,24 @@ export interface Taken {
 
 interface Watched {
   id: number;
+  path: Buffer;
+  excludes: readonly ExcludeTest[];
   /** The root's path as a string; null if it isn't valid UTF-8 (then it can't be watched). */
   dir: string | null;
+  /** The same folder with symlinks resolved, as some systems report events (macOS /private). */
+  real: string | null;
+  /** The folder's identity (device and inode) when the watch began. */
+  identity: string | null;
   sub: { unsubscribe(): Promise<void> } | null;
+  /** A subscribe under way. */
+  starting: boolean;
+  /** Failed subscribes in a row, and when to try again. */
+  failures: number;
+  retryAt: number;
   /** The next run must walk all of this root. */
   full: boolean;
+  /** Start the watch again after the next run (Linux: a folder came in). */
+  restart: boolean;
   /** Relative paths, '/'-separated, that changed since the last run took them. */
   paths: Set<string>;
 }
@@ -68,6 +100,7 @@ const outside = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || i
 
 export const DEFAULT_DEBOUNCE_MS = 30_000;
 const DEFAULT_MAX_PATHS = 10_000;
+const RETRY_MAX_MS = 60 * 60_000;
 
 /** A path as a string, or null if the bytes aren't UTF-8 (a string can't name it then). */
 function utf8(b: Uint8Array): string | null {
@@ -75,54 +108,126 @@ function utf8(b: Uint8Array): string | null {
   return Buffer.from(s, "utf8").equals(Buffer.from(b)) ? s : null;
 }
 
+function realOf(dir: string): string | null {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return null;
+  }
+}
+
+function identityOf(path: string): string | null {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.dev}:${s.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export class ChangeWatcher {
   readonly #o: ChangeWatcherOptions;
+  readonly #platform: NodeJS.Platform;
   readonly #roots = new Map<number, Watched>();
   #timer: unknown = null;
-  /** Bumped by stop(): subscriptions that finish after it are dropped. */
+  /** Bumped by stop(): work started before it stops where it is. */
   #epoch = 0;
 
   constructor(o: ChangeWatcherOptions) {
     this.#o = o;
+    this.#platform = o.platform ?? process.platform;
+  }
+
+  get #now(): number {
+    return (this.#o.now ?? Date.now)();
   }
 
   /**
    * Watches exactly these roots: new ones start (needing a full scan, since what changed before
-   * is unknown), ones no longer listed stop. A root whose watch failed to start is tried again.
+   * is unknown), ones no longer listed stop, and ones whose watch failed or must start again are
+   * started again (failed ones after a growing wait).
    */
   async watch(roots: readonly WatchRoot[]): Promise<void> {
     const epoch = this.#epoch;
-    const want = new Set(roots.map((r) => r.id));
-    for (const [id, w] of this.#roots)
-      if (!want.has(id)) {
+    const want = new Map(roots.map((r) => [r.id, r]));
+    for (const [id, w] of [...this.#roots]) {
+      const r = want.get(id);
+      // An ID can be reused for another folder: that's another root.
+      if (!r || !w.path.equals(Buffer.from(r.path))) {
         this.#roots.delete(id);
         await w.sub?.unsubscribe().catch(() => {});
+        if (epoch !== this.#epoch) return;
       }
+    }
     for (const r of roots) {
+      if (epoch !== this.#epoch) return;
       let w = this.#roots.get(r.id);
       if (!w) {
-        w = { id: r.id, dir: utf8(r.path), sub: null, full: true, paths: new Set() };
+        const dir = utf8(r.path);
+        w = {
+          id: r.id,
+          path: Buffer.from(r.path),
+          excludes: r.excludes ?? [],
+          dir,
+          real: null,
+          identity: null,
+          sub: null,
+          starting: false,
+          failures: 0,
+          retryAt: 0,
+          full: true,
+          restart: false,
+          paths: new Set(),
+        };
         this.#roots.set(r.id, w);
       }
-      if (w.sub || w.dir === null) continue;
-      const watched = w;
-      try {
-        const sub = await this.#o.subscribe(
-          watched.dir!,
-          (err, events) => this.#events(watched, err, events),
-          { ignore: [...this.#o.ignore] },
-        );
-        if (epoch !== this.#epoch || this.#roots.get(r.id) !== watched) {
-          await sub.unsubscribe().catch(() => {});
-          continue;
-        }
-        watched.sub = sub;
-        // Whatever changed before now went unseen.
-        watched.full = true;
-      } catch (e) {
-        watched.full = true;
-        this.#o.onError?.(watched.dir!, e as Error);
+      w.excludes = r.excludes ?? [];
+      if (w.restart && w.sub) {
+        const old = w.sub;
+        w.sub = null;
+        w.restart = false;
+        await old.unsubscribe().catch(() => {});
+        if (epoch !== this.#epoch) return;
       }
+      if (w.sub || w.starting || w.dir === null || this.#now < w.retryAt) continue;
+      await this.#start(w, epoch);
+    }
+  }
+
+  async #start(w: Watched, epoch: number): Promise<void> {
+    w.starting = true;
+    // Whatever changes before the watch is in place goes unseen.
+    w.full = true;
+    try {
+      const sub = await this.#o.subscribe(
+        w.dir!,
+        (err, events) => this.#events(w, err, events),
+        // Parcel reads a path with glob characters as a glob; those are filtered here instead.
+        { ignore: this.#o.ignore.filter((p) => !/[[\]{}()*?!]/.test(p)) },
+      );
+      if (epoch !== this.#epoch || this.#roots.get(w.id) !== w) {
+        await sub.unsubscribe().catch(() => {});
+        return;
+      }
+      w.sub = sub;
+      w.real = realOf(w.dir!);
+      w.identity = (this.#o.identity ?? identityOf)(w.dir!);
+      w.failures = 0;
+      w.retryAt = 0;
+    } catch (e) {
+      w.failures++;
+      w.retryAt = this.#now + Math.min(RETRY_MAX_MS, 60_000 * 2 ** (w.failures - 1));
+      this.#o.onError?.(w.dir!, e as Error);
+    } finally {
+      w.starting = false;
     }
   }
 
@@ -141,6 +246,8 @@ export class ChangeWatcher {
     const changed = new Map<number, Uint8Array[]>();
     const took: { w: Watched; full: boolean; paths: Set<string> }[] = [];
     for (const w of this.#roots.values()) {
+      // The folder was replaced (or unmounted) under its watch: the watch is of something else.
+      if (w.sub && (this.#o.identity ?? identityOf)(w.dir!) !== w.identity) this.#drop(w);
       // A root that isn't watched right now can't say what changed.
       const full = w.full || !w.sub;
       if (!full)
@@ -170,37 +277,76 @@ export class ChangeWatcher {
     return !!this.#roots.get(id)?.sub;
   }
 
+  /** Ends a watch that can no longer be trusted: the root is walked whole, and watched again. */
+  #drop(w: Watched): void {
+    w.full = true;
+    const sub = w.sub;
+    w.sub = null;
+    void sub?.unsubscribe().catch(() => {});
+  }
+
+  /** `path` relative to the root, or null if it isn't inside it. */
+  #relative(w: Watched, path: string): string | null {
+    for (const base of [w.dir!, w.real]) {
+      if (base === null) continue;
+      const rel = relative(base, path);
+      if (!outside(rel)) return rel;
+    }
+    return null;
+  }
+
   #events(w: Watched, err: Error | null, events: readonly WatchEvent[]): void {
-    if (this.#roots.get(w.id) !== w) return;
+    if (this.#roots.get(w.id) !== w || !w.sub) return;
+    let any = false;
     if (err) {
-      // Dropped events, a watch that broke: anything may have changed.
-      w.full = true;
+      // Dropped events, a watch that broke (which may have ended it): anything may have changed.
       this.#o.onError?.(w.dir!, err);
+      this.#drop(w);
+      any = true;
     } else {
-      let any = false;
       for (const ev of events) {
         if (this.#ignored(ev.path)) continue;
-        any = true;
-        const rel = relative(w.dir!, ev.path);
-        if (rel === "" || outside(rel)) {
-          // The root itself (or something outside it): walk it all.
-          w.full = true;
-          continue;
+        const rel = this.#relative(w, ev.path);
+        if (rel === null || rel === "") {
+          // The root itself was deleted, moved or replaced: its watch may be gone with it.
+          this.#drop(w);
+          any = true;
+          break;
         }
         const parts = rel.split(sep);
-        // A name a string couldn't hold: what's above it is still exact.
-        const bad = parts.findIndex((p) => p.includes("�"));
+        if (this.#excluded(w, parts)) continue;
+        any = true;
+        // Names a string couldn't hold, and Windows short names (LONGFO~1): what's above them is
+        // still exact.
+        const bad = parts.findIndex(
+          (p) => p.includes("�") || (this.#platform === "win32" && /~\d/.test(p)),
+        );
         if (bad === 0) w.full = true;
         else w.paths.add((bad > 0 ? parts.slice(0, bad) : parts).join("/"));
+        // Linux watches a folder that comes in, but not the folders inside it.
+        if (this.#platform === "linux" && ev.type === "create" && !w.restart)
+          if ((this.#o.isDir ?? isDirectory)(ev.path)) w.restart = true;
       }
       this.#cap(w);
-      if (!any) return;
     }
-    if (this.#timer === null)
+    if (any && this.#timer === null)
       this.#timer = (this.#o.setTimer ?? ((f: () => void, ms: number) => setTimeout(f, ms)))(() => {
         this.#timer = null;
         this.#o.onBatch();
       }, this.#o.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+  }
+
+  /** Whether an exclude rule covers the path (its folders, or the entry itself as a file). */
+  #excluded(w: Watched, parts: readonly string[]): boolean {
+    if (!w.excludes.length) return false;
+    for (let i = 0; i < parts.length; i++) {
+      const rel = parts.slice(0, i + 1).join("/");
+      const last = i === parts.length - 1;
+      // An ancestor is a folder. The entry itself may be either: only a rule for files (or for
+      // both) is sure to exclude it, so a folder rule doesn't hide a file of that name.
+      if (w.excludes.some((x) => x.test(rel, parts[i]!, !last))) return true;
+    }
+    return false;
   }
 
   #cap(w: Watched): void {

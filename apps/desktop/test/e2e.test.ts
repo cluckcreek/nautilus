@@ -56,6 +56,7 @@ async function launch(userData: string, extraArgs: string[] = []) {
       NAUTILUS_TEST_S3_ENDPOINT: endpoint,
       NAUTILUS_TEST_FAST_KDF: "1",
       NAUTILUS_TEST_WATCH_DEBOUNCE_MS: "500",
+      NAUTILUS_TEST_CHANGES_GAP_MS: "0",
     },
   });
   open.push(app);
@@ -336,6 +337,15 @@ describe.runIf(enabled)("desktop app", () => {
     for (const [n, write] of [
       [2, () => writeFileSync(join(source, "docs", "b.txt"), "a new file\n")],
       [3, () => writeFileSync(join(source, "docs", "a.txt"), "changed\n")],
+      // Two levels down, in a folder made after the watch began.
+      [
+        4,
+        () => {
+          mkdirSync(join(source, "docs", "new", "deeper"), { recursive: true });
+          writeFileSync(join(source, "docs", "new", "deeper", "c.txt"), "deep\n");
+        },
+      ],
+      [5, () => writeFileSync(join(source, "docs", "new", "deeper", "c.txt"), "deeper still\n")],
     ] as const) {
       const before = st.lastRun!;
       write();
