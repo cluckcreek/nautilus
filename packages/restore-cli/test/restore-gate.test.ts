@@ -33,9 +33,10 @@ import {
   makeCorpus,
   mutateCorpus,
   type CorpusScale,
+  type Described,
 } from "../../testkit/src/corpus.js";
 import { main } from "../src/cli/main.js";
-import { S3Source } from "../src/reader/index.js";
+import { S3Source, VaultReader, type S3SourceOptions } from "../src/reader/index.js";
 import { fakeS3 } from "./fixture.js";
 
 const scale = (process.env.NAUTILUS_GATE_SCALE ?? "ci") as CorpusScale;
@@ -85,6 +86,79 @@ describe.runIf(process.env.NAUTILUS_GATE === "1")(
         const { db } = StateDb.open(join(base, "state.db"), { vaultId: vault.vaultId });
         const root = db.addRoot(Buffer.from(src));
 
+        /** Restores `snapshot` with core and compares it with `expected`. */
+        const byCore = async (
+          snapshot: string,
+          expected: Map<string, Described>,
+          label: string,
+        ) => {
+          const into = join(base, "core");
+          const report = await restoreSnapshot(
+            { store, keys: vault.keys, vaultId: vault.vaultId },
+            { snapshot, into },
+          );
+          expect(report.failed, label).toEqual([]);
+          expect(report.renamed, label).toEqual([]);
+          expect(compareTrees(expected, describeTree(join(into, "Data"))), label).toEqual([]);
+          rmSync(into, { recursive: true, force: true });
+        };
+
+        /** A source for the CLI and its reader: the emulator, or a fake S3 over the store's objects. */
+        const cliSource = async (): Promise<((x: S3SourceOptions) => S3Source) | undefined> => {
+          if (emulated) return undefined;
+          const { client } = fakeS3(await objectsOf(store));
+          return (x) => new S3Source({ ...x, client });
+        };
+
+        /** Restores `snapshot` with the independent CLI and compares it with `expected`. */
+        const byCli = async (snapshot: string, expected: Map<string, Described>, label: string) => {
+          const into = join(base, "cli");
+          const err: string[] = [];
+          const source = await cliSource();
+          const code = await main(
+            [
+              "restore",
+              snapshot,
+              "--to",
+              into,
+              "--bucket",
+              bucket,
+              "--region",
+              region,
+              ...(emulated ? ["--endpoint", endpoint!] : []),
+            ],
+            {
+              out: () => {},
+              err: (l) => err.push(l),
+              secret: async () => PASS,
+              ...(source ? { source } : {}),
+            },
+          );
+          expect(code, `${label}: ${err.join("\n")}`).toBe(0);
+          expect(compareTrees(expected, describeTree(join(into, "Data"))), label).toEqual([]);
+          rmSync(into, { recursive: true, force: true });
+        };
+
+        /** Files stored with chunk lists in `snapshot`, read with the CLI's reader. */
+        const chunkListed = async (snapshot: string): Promise<number> => {
+          const opts = { bucket, region, ...(emulated ? { endpoint: endpoint! } : {}) };
+          const make = await cliSource();
+          const reader = await VaultReader.open(make ? make(opts) : new S3Source(opts), {
+            passphrase: PASS,
+          });
+          await reader.loadIndex();
+          let n = 0;
+          const walk = async (pages: readonly Uint8Array[]): Promise<void> => {
+            for (const e of await reader.readDir(pages)) {
+              if (e.chunkLists) n++;
+              if (e.kind === "dir") await walk(e.tree!);
+            }
+          };
+          for (const r of (await reader.snapshot(snapshot)).roots) await walk(r.tree);
+          return n;
+        };
+
+        const runs: { snapshot: string; expected: Map<string, Described> }[] = [];
         for (let run = 0; run < RUNS; run++) {
           if (run > 0) mutateCorpus(src, seed, run);
           const expected = describeTree(src);
@@ -96,52 +170,19 @@ describe.runIf(process.env.NAUTILUS_GATE === "1")(
             ...(scale === "ci" ? { test: { chunkLists: { threshold: 8, size: 8 } } } : {}),
           });
           expect(r.issues, `run ${run}`).toEqual([]);
-
-          // Core's restore engine.
-          const byCore = join(base, `core-${run}`);
-          const report = await restoreSnapshot(
-            { store, keys: vault.keys, vaultId: vault.vaultId },
-            { snapshot: r.snapshot, into: byCore },
+          // The chunk-list path must really be taken, whatever the chunker's sizes become.
+          expect(await chunkListed(r.snapshot), `chunk-listed files, run ${run}`).toBeGreaterThan(
+            0,
           );
-          expect(report.failed, `run ${run}`).toEqual([]);
-          expect(report.renamed, `run ${run}`).toEqual([]);
-          expect(
-            compareTrees(expected, describeTree(join(byCore, "Data"))),
-            `core, run ${run}`,
-          ).toEqual([]);
-          rmSync(byCore, { recursive: true, force: true });
+          runs.push({ snapshot: r.snapshot, expected });
+          await byCore(r.snapshot, expected, `core, run ${run}`);
+          await byCli(r.snapshot, expected, `CLI, run ${run}`);
+        }
 
-          // The independent CLI.
-          const byCli = join(base, `cli-${run}`);
-          const err: string[] = [];
-          const objects = emulated ? null : await objectsOf(store);
-          const code = await main(
-            [
-              "restore",
-              r.snapshot,
-              "--to",
-              byCli,
-              "--bucket",
-              bucket,
-              "--region",
-              region,
-              ...(emulated ? ["--endpoint", endpoint!] : []),
-            ],
-            {
-              out: () => {},
-              err: (l) => err.push(l),
-              secret: async () => PASS,
-              ...(objects
-                ? { source: (x) => new S3Source({ ...x, client: fakeS3(objects).client }) }
-                : {}),
-            },
-          );
-          expect(code, err.join("\n")).toBe(0);
-          expect(
-            compareTrees(expected, describeTree(join(byCli, "Data"))),
-            `CLI, run ${run}`,
-          ).toEqual([]);
-          rmSync(byCli, { recursive: true, force: true });
+        // Later runs mustn't have spoiled earlier snapshots: restore them all again.
+        for (const [run, { snapshot, expected }] of runs.entries()) {
+          await byCore(snapshot, expected, `core, run ${run} after the last run`);
+          await byCli(snapshot, expected, `CLI, run ${run} after the last run`);
         }
         db.close();
         rmSync(base, { recursive: true, force: true });

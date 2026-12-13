@@ -12,7 +12,6 @@ import { createCipheriv, createHash } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -132,8 +131,9 @@ export function makeCorpus(dir: string, o: CorpusOptions): void {
   }
 
   // Deep nesting.
+  // Fewer levels on Windows, where paths past 260 characters need long-path support.
   let deep = at("deep");
-  for (let i = 0; i < 40; i++) deep = join(deep, `level-${i}`);
+  for (let i = 0; i < (posix ? 40 : 20); i++) deep = join(deep, `level-${i}`);
   mkdirSync(deep, { recursive: true });
   writeFileSync(join(deep, "bottom.txt"), "the bottom\n");
 
@@ -143,10 +143,14 @@ export function makeCorpus(dir: string, o: CorpusOptions): void {
   writeFileSync(at("names", "日本語.txt"), "japanese");
   const nfc = "café";
   const nfd = "café";
+  // Variants only where the restore keeps them apart too: on Windows and macOS it renames one of
+  // each pair (spec §9.2), whatever the file system at hand does.
+  const variants = process.platform === "linux";
   writeFileSync(at("names", nfc), "nfc");
-  if (distinct(dir, nfc, nfd)) writeFileSync(at("names", nfd), "nfd");
+  if (variants && distinct(dir, nfc, nfd)) writeFileSync(at("names", nfd), "nfd");
   writeFileSync(at("names", "Readme"), "mixed case");
-  if (distinct(dir, "Readme", "README")) writeFileSync(at("names", "README"), "upper case");
+  if (variants && distinct(dir, "Readme", "README"))
+    writeFileSync(at("names", "README"), "upper case");
   if (process.platform === "linux") {
     const raw = Buffer.from([0x6e, 0x6f, 0x74, 0x2d, 0xff, 0xfe, 0x2e, 0x62, 0x69, 0x6e]);
     writeFileSync(Buffer.concat([Buffer.from(at("names") + "/"), raw]), "not utf-8");
@@ -215,12 +219,32 @@ export function mutateCorpus(dir: string, seed: number, step: number): void {
   mkdirSync(at("added", `step-${step}`), { recursive: true });
   for (let i = 0; i < 20; i++)
     writeFileSync(at("added", `step-${step}`, `new-${i}`), `added at step ${step}: ${r()}\n`);
-  if (existsSync(at("dupes", "a", "copy"))) rmSync(at("dupes", "a", "copy"));
+  // A duplicate goes, and comes back.
+  if (step % 2) rmSync(at("dupes", "a", "copy"), { force: true });
+  else writeFileSync(at("dupes", "a", "copy"), readFileSync(at("dupes", "original")));
+  // A folder renamed: last step's additions.
+  if (step > 1) renameSync(at("added", `step-${step - 1}`), at("added", `moved-${step - 1}`));
+  // Only the time changes.
+  const t = 1_200_000_000 + step * 86_400 + pick(r, 1_000_000) / 1e6;
+  utimesSync(at("times", `t${step % 5}`), t, t);
+  if (posix) {
+    // Only the mode changes.
+    chmodSync(at("modes", "script"), step % 2 ? 0o700 : 0o755);
+    // A symlink pointed elsewhere.
+    const link = at("links", "to-file");
+    rmSync(link);
+    symlinkSync(step % 2 ? "../large/random.bin" : "../one-byte", link);
+    // A file that becomes a symlink.
+    const now = at("added", `step-${step}`, "new-1");
+    rmSync(now);
+    symlinkSync("new-2", now);
+  }
 }
 
 /** One entry of a folder, as the comparison sees it. */
 export interface Described {
-  kind: "file" | "dir" | "symlink";
+  /** "other": a FIFO, socket or device, which the corpus never has. */
+  kind: "file" | "dir" | "symlink" | "other";
   /** Files: SHA-256 of the contents, hex. */
   sha256?: string;
   size?: number;
@@ -231,16 +255,25 @@ export interface Described {
   target?: string;
 }
 
-/** Every entry under `dir` by relative path (bytes as latin1, "/" between components). */
+/**
+ * Every entry under `dir` by relative path (bytes as latin1, "/" between components). Not `dir`
+ * itself: a snapshot root keeps no mode or time of its own (spec §10).
+ */
 export function describeTree(dir: string): Map<string, Described> {
   const out = new Map<string, Described>();
+  const meta = (st: { mtimeNs: bigint; mode: bigint }) => ({
+    mtimeNs: st.mtimeNs,
+    ...(posix ? { mode: Number(st.mode & 0o777n) } : {}),
+  });
   const walk = (abs: Buffer, rel: string) => {
     for (const name of readdirSync(abs, { encoding: "buffer" })) {
       const p = Buffer.concat([abs, Buffer.from("/"), name]);
       const r = rel ? `${rel}/${name.toString("latin1")}` : name.toString("latin1");
       const st = lstatSync(p, { bigint: true });
-      const base = { mtimeNs: st.mtimeNs, ...(posix ? { mode: Number(st.mode & 0o777n) } : {}) };
-      if (st.isSymbolicLink())
+      const base = meta(st);
+      if (!st.isSymbolicLink() && !st.isDirectory() && !st.isFile())
+        out.set(r, { ...base, kind: "other" });
+      else if (st.isSymbolicLink())
         out.set(r, {
           ...base,
           kind: "symlink",
@@ -284,6 +317,7 @@ export function compareTrees(
       diffs.push(`${path}: missing`);
       continue;
     }
+    if (e.kind === "other" || a.kind === "other") diffs.push(`${path}: not a file, folder or link`);
     if (a.kind !== e.kind) diffs.push(`${path}: is a ${a.kind}, was a ${e.kind}`);
     if (e.sha256 !== a.sha256) diffs.push(`${path}: contents differ`);
     if (e.size !== a.size) diffs.push(`${path}: size ${a.size}, was ${e.size}`);
