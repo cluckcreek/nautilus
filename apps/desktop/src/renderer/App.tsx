@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { AppState, CancelOutcome } from "../shared/api.js";
+import { BackupScreens } from "./backups.js";
 import { call, explain } from "./bridge.js";
 import {
   Connect,
@@ -102,7 +103,9 @@ export function App() {
               (e) => setError(explain(e, "other")),
             )
           }
-        />
+        >
+          <BackupScreens />
+        </Home>
       );
   }
 }

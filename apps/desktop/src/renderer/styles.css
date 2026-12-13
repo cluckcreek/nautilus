@@ -278,3 +278,120 @@ button:disabled {
   font-size: 1.1em;
   user-select: text;
 }
+
+/* ---- backups, folders, restore (M1-16) ---- */
+
+h2 {
+  font-size: 1.15rem;
+  margin: 0 0 8px;
+}
+
+section {
+  border-top: 1px solid var(--border);
+  padding: 20px 0 24px;
+}
+
+section p {
+  margin: 0 0 6px;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.row .grow {
+  align-self: center;
+}
+
+label.inline {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-weight: 400;
+}
+
+select {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.result {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  margin: 10px 0;
+}
+
+.flagged {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.roots {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.roots > li {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.roots .row {
+  margin-top: 0;
+  align-items: center;
+}
+
+.excludes {
+  margin-top: 8px;
+}
+
+.excludes textarea {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+  font-size: 0.9em;
+}
+
+.excludes button {
+  margin-top: 6px;
+}
+
+.snapshots {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 10px;
+  font-size: 0.93em;
+}
+
+.snapshots th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.snapshots th,
+.snapshots td {
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.snapshots td.mono {
+  overflow-wrap: anywhere;
+}
+
+.snapshots button {
+  padding: 4px 10px;
+}

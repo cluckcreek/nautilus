@@ -249,6 +249,18 @@ export class ChangeWatcher {
     }
   }
 
+  /**
+   * The next run walks this root in full, or every root with no ID: what the watch dropped as
+   * excluded may be wanted now (the excludes changed).
+   */
+  rescan(id?: number): void {
+    for (const w of this.#roots.values())
+      if (id === undefined || w.id === id) {
+        w.full = true;
+        w.paths.clear();
+      }
+  }
+
   /** Stops every watch (the vault locked): what was gathered is forgotten. */
   async stop(): Promise<void> {
     this.#epoch++;

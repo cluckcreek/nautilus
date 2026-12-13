@@ -30,6 +30,12 @@ export const ScheduleSchema = z.object({
 export type Schedule = z.infer<typeof ScheduleSchema>;
 
 const passphrase = z.string().min(1).max(1024);
+/** A folder's ID in the state database. */
+const rootId = z.number().int().positive();
+/** Exclude patterns, one per line as the user typed them (blank lines and # comments allowed). */
+const patterns = z.array(z.string().max(1024)).max(1000);
+/** A snapshot's name: 64 hex. */
+const snapshotName = z.string().regex(/^[0-9a-f]{64}$/);
 const words = z.string().min(1).max(1024);
 
 export const methods = {
@@ -61,6 +67,18 @@ export const methods = {
   cancelBackup: z.tuple([]),
   backupStatus: z.tuple([]),
   setSchedule: z.tuple([ScheduleSchema]),
+  /** The folders being backed up, with their exclude patterns. */
+  listRoots: z.tuple([]),
+  /** Asks the user for a folder (main shows the dialog: the renderer never names a path). */
+  addRoot: z.tuple([]),
+  removeRoot: z.tuple([rootId]),
+  /** Replaces one folder's exclude patterns, or with null those for every folder. */
+  setExcludes: z.tuple([rootId.nullable(), patterns]),
+  listSnapshots: z.tuple([]),
+  /** Asks the user for a folder, then restores the whole snapshot into it. */
+  restoreSnapshot: z.tuple([snapshotName]),
+  restoreStatus: z.tuple([]),
+  cancelRestore: z.tuple([]),
 } as const;
 
 export type Method = keyof typeof methods;
@@ -113,6 +131,90 @@ export interface Results {
   cancelBackup: BackupStatus;
   backupStatus: BackupStatus;
   setSchedule: BackupStatus;
+  listRoots: RootsInfo;
+  addRoot: RootsInfo;
+  removeRoot: RootsInfo;
+  setExcludes: RootsInfo;
+  listSnapshots: SnapshotsInfo;
+  /** Null: the user closed the folder dialog. */
+  restoreSnapshot: RestoreResult | null;
+  restoreStatus: RestoreStatus;
+  cancelRestore: RestoreStatus;
+}
+
+/** The folders being backed up. Paths are for display only. */
+export interface RootsInfo {
+  roots: { id: number; path: string; excludes: string[] }[];
+  /** Patterns for every folder. */
+  excludes: string[];
+  /** Patterns that always apply (caches, temporary files). */
+  defaults: string[];
+}
+
+export interface SnapshotInfo {
+  name: string;
+  /** When the run that made it finished (ms since the epoch). */
+  time: number;
+  /** The name of the device that made it. */
+  device: string;
+  thisDevice: boolean;
+  /** The folders in it, for display. */
+  roots: string[];
+  files: number | null;
+  bytes: number | null;
+}
+
+export interface SnapshotsInfo {
+  /** Newest first. */
+  snapshots: SnapshotInfo[];
+  /** Snapshots that couldn't be read. */
+  unreadable: number;
+}
+
+/** What a restore did. */
+export interface RestoreResult {
+  outcome: "done" | "cancelled" | "locked" | "failed";
+  /** Why it stopped, when it failed partway. */
+  error?: string;
+  /** The folder restored into, for display. */
+  into: string;
+  files: number;
+  bytes: number;
+  /** Entries restored under another name. */
+  renamed: number;
+  /** Entries not restored, or not completely: the first 100. */
+  failed: { path: string; error: string }[];
+  failedCount: number;
+  /** Symlinks left out. */
+  skipped: number;
+  /** Index files or packs that couldn't be read: their chunks were looked for elsewhere. */
+  unreadable: number;
+}
+
+export interface RestoreStatus {
+  /** The restore under way. */
+  running: { snapshot: string; files: number; bytes: number } | null;
+}
+
+/** A file the last run left out, or left at an older version. */
+export interface FlaggedFile {
+  /** The folder, then the path under it, for display. */
+  root: string;
+  path: string;
+  reason: string;
+  message: string;
+}
+
+/** What the last finished run backed up. */
+export interface LastResult {
+  time: number;
+  snapshot: string;
+  files: number;
+  bytes: number;
+  newBytes: number;
+  /** The first 100 flagged files. */
+  issues: FlaggedFile[];
+  issueCount: number;
 }
 
 export interface BackupRequestInfo {
@@ -142,6 +244,8 @@ export interface BackupStatus {
   lastOutcome: "done" | "nothing" | "failed" | "cancelled" | null;
   /** Why the last run failed, if it did. */
   lastError: string | null;
+  /** The last run that finished, since the app started. */
+  lastResult: LastResult | null;
 }
 
 export type Params<M extends Method> = z.infer<(typeof methods)[M]>;

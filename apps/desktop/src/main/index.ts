@@ -33,6 +33,7 @@ import {
   methods,
   type AppState,
   type BackupStatus,
+  type LastResult,
   type Method,
   type Params,
   type Result,
@@ -259,9 +260,27 @@ function withoutRunTimes(c: Config): Config {
   return rest;
 }
 
+/** What the last finished run backed up, for the status screen. Not kept across restarts. */
+let lastResult: LastResult | null = null;
+
 async function runBackup(full: boolean): Promise<RunOutcome> {
   const r = await core.call("backup", { full });
+  if (r.outcome === "done") {
+    const { outcome: _o, ...rest } = r;
+    void _o;
+    lastResult = { time: Date.now(), ...rest };
+  }
   return r.outcome;
+}
+
+/** Asks the user for a folder. Main does it, so the renderer never names a path. */
+async function pickFolder(title: string, buttonLabel: string): Promise<string | null> {
+  const r = await dialog.showOpenDialog(window!, {
+    title,
+    buttonLabel,
+    properties: ["openDirectory", "createDirectory"],
+  });
+  return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
 }
 
 async function startScheduler(): Promise<void> {
@@ -301,6 +320,7 @@ async function backupStatus(): Promise<BackupStatus> {
     lastRun: st.lastRun,
     lastOutcome: st.lastOutcome,
     lastError: st.lastError,
+    lastResult,
   };
 }
 
@@ -357,6 +377,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
       storage: { bucket: p.bucket, region: p.region },
     }));
     scheduler?.reset();
+    lastResult = null;
     await core.call("configure", sc);
     configured = true;
     return state();
@@ -373,6 +394,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
       return rest;
     });
     scheduler?.reset();
+    lastResult = null;
     return state();
   },
 
@@ -384,6 +406,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
       // A new vault: its first backup is due now, whenever the last one went.
       await updateConfig(withoutRunTimes).catch(() => {});
       scheduler?.reset();
+      lastResult = null;
       scheduler?.unlocked();
       return { recoveryWords: r.recoveryWords, state: await state() };
     } finally {
@@ -393,6 +416,8 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
 
   async confirmRecovery(words) {
     await core.call("confirmRecovery", words);
+    // A run waits for this (spec §7.2) as it does for an unlock.
+    scheduler?.unlocked();
     return state();
   },
 
@@ -415,6 +440,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
 
   async confirmNewRecoveryKey(words) {
     await core.call("confirmNewRecoveryKey", words);
+    scheduler?.unlocked();
     return state();
   },
 
@@ -444,6 +470,35 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     await updateConfig((c) => ({ ...c, schedule }));
     s.setSettings(schedule);
     return backupStatus();
+  },
+
+  listRoots: () => core.call("listRoots"),
+
+  async addRoot() {
+    const path = await pickFolder("Choose a folder to back up", "Back up this folder");
+    return path === null ? core.call("listRoots") : core.call("addRoot", path);
+  },
+
+  removeRoot: (id) => core.call("removeRoot", id),
+
+  // The core process makes the next run walk the folders in full.
+  setExcludes: (rootId, patterns) => core.call("setExcludes", rootId, patterns),
+
+  listSnapshots: () => core.call("listSnapshots"),
+
+  async restoreSnapshot(name) {
+    // One at a time, so one folder dialog at a time too.
+    if ((await core.call("restoreStatus")).running)
+      throw new Error("A restore is already running.");
+    const into = await pickFolder("Choose a folder to restore into", "Restore here");
+    return into === null ? null : core.call("restore", name, into);
+  },
+
+  restoreStatus: () => core.call("restoreStatus"),
+
+  async cancelRestore() {
+    await core.call("cancelRestore");
+    return core.call("restoreStatus");
   },
 };
 

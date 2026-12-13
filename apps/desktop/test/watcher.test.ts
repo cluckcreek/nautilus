@@ -96,6 +96,29 @@ describe("ChangeWatcher", () => {
     );
   });
 
+  it("rescan: a root whose excludes changed is walked whole next time, or every root", async () => {
+    const { cw, w } = setup();
+    await cw.watch([A, B]);
+    await cw.take();
+    w.emit(DOCS, [["update", at(DOCS, "a")]]);
+    w.emit(PICS, [["update", at(PICS, "p")]]);
+    cw.rescan(1);
+    expect(text((await cw.take()).changed)).toEqual(new Map([[2, ["p"]]]));
+    expect(text((await cw.take()).changed)).toEqual(
+      new Map([
+        [1, []],
+        [2, []],
+      ]),
+    );
+    cw.rescan();
+    expect((await cw.take()).changed.size).toBe(0);
+    // A run under way when the excludes changed doesn't undo it.
+    const during = await cw.take();
+    cw.rescan(2);
+    during.putBack();
+    expect([...(await cw.take()).changed.keys()]).toEqual([1]);
+  });
+
   it("asks for one run per batch, when the batch's window ends", async () => {
     const { cw, w, timers, fire, batches } = setup();
     await cw.watch([A]);
