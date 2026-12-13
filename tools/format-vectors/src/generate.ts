@@ -1592,10 +1592,27 @@ function pack() {
   ];
 
   const indexKey = `index/${hex(det("index-name", 32))}`;
-  const indexPayload = cbor({
-    v: 1,
-    packs: [{ pack: Buffer.from(packName, "hex"), chunks: locs }],
+  const indexPack = { pack: Buffer.from(packName, "hex"), chunks: locs };
+  const indexPayload = cbor({ v: 1, packs: [indexPack] });
+  const badIndex = (label: string, pack: Record<string, unknown>) => ({
+    label,
+    payload: hex(cbor({ v: 1, packs: [pack] })),
+    error: "FormatError",
   });
+  const lastLoc = locs.at(-1)!;
+  const malformedIndexes = [
+    // 41 bytes: the shortest envelope (§6.2) less the two bytes a record leaves off (§8.2).
+    badIndex("record of 40 bytes", {
+      ...indexPack,
+      chunks: [...locs.slice(0, -1), [lastLoc[0], lastLoc[1], lastLoc[2], 40]],
+    }),
+    badIndex("records out of offset order", { ...indexPack, chunks: [...locs].reverse() }),
+    badIndex("no chunks", { ...indexPack, chunks: [] }),
+    badIndex("pack name of 31 bytes", {
+      ...indexPack,
+      pack: Buffer.from(packName, "hex").subarray(0, 31),
+    }),
+  ];
   const index = seal({
     key: keys.meta,
     type: 0x30,
@@ -1606,14 +1623,44 @@ function pack() {
   });
 
   const snapKey = `snapshots/${hex(det("snapshot-name", 32))}`;
-  const snapPayload = cbor({
+  const snapBody = {
     v: 1,
     time: createdMs,
     device: det("device-laptop", 16),
     roots: [{ path: "/home/user/Documents", tree: [treeId] }],
     tags: ["vector"],
     stats: { files: 2, bytes: hello.length + big.length, newBytes: hello.length + big.length },
+  };
+  const snapPayload = cbor(snapBody);
+  const root = snapBody.roots[0]!;
+  const badSnapshot = (label: string, body: Record<string, unknown>) => ({
+    label,
+    payload: hex(cbor(body)),
+    error: "FormatError",
   });
+  const without = (k: string) =>
+    Object.fromEntries(Object.entries(snapBody).filter(([x]) => x !== k));
+  const malformedSnapshots = [
+    // time-ms is a uint (§3): a time before 1970 is never written, and readers refuse it.
+    badSnapshot("negative time", { ...snapBody, time: -1 }),
+    badSnapshot("time as text", { ...snapBody, time: "2026-01-01T00:00:00Z" }),
+    badSnapshot("no time", without("time")),
+    badSnapshot("no device", without("device")),
+    badSnapshot("device of 15 bytes", { ...snapBody, device: det("device-laptop", 15) }),
+    badSnapshot("no roots", { ...snapBody, roots: [] }),
+    badSnapshot("root without tree pages", { ...snapBody, roots: [{ ...root, tree: [] }] }),
+    badSnapshot("tree page ID of 31 bytes", {
+      ...snapBody,
+      roots: [{ ...root, tree: [treeId.subarray(0, 31)] }],
+    }),
+    badSnapshot("root path that is a number", { ...snapBody, roots: [{ ...root, path: 7 }] }),
+    badSnapshot("parent of 31 bytes", { ...snapBody, parent: det("parent", 31) }),
+    badSnapshot("tag that is bytes", { ...snapBody, tags: [Buffer.from("vector")] }),
+    badSnapshot("negative stats.files", {
+      ...snapBody,
+      stats: { ...snapBody.stats, files: -1 },
+    }),
+  ];
   const snapshot = seal({
     key: keys.meta,
     type: 0x40,
@@ -1637,6 +1684,12 @@ function pack() {
     malformedNote:
       "Each malformed pack has the same S3 key as pack. Reading its trailer and opening every record it lists must fail with the given class.",
     malformed,
+    malformedIndexesNote:
+      "Index file payloads (§8.3) that readers must reject with the given class when parsing them.",
+    malformedIndexes,
+    malformedSnapshotsNote:
+      "Snapshot payloads (§10) that readers must reject with the given class when parsing them.",
+    malformedSnapshots,
     treePayload: hex(tree),
     expectedRestore: [
       { path: "/home/user/Documents/big.txt", kind: "file", mode: 0o644, mtime, content: hex(big) },
