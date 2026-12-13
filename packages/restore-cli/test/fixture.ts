@@ -2,6 +2,7 @@
  * Builds vaults for the CLI tests with @nautilus/core as the writer: a tree described in plain data
  * becomes chunks, one pack, one index file and a snapshot, in a map of S3 objects.
  */
+import { GetObjectCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
 import {
   ARGON2_TEST_PARAMS,
   chunkBindingName,
@@ -134,4 +135,41 @@ export async function makeVault() {
   };
 
   return { objects, recoveryWords, snapshot };
+}
+
+/** A fake S3 client over a map of objects: GET (with ranges) and LIST only. */
+export function fakeS3(objects: Map<string, Uint8Array>) {
+  const sent: string[] = [];
+  const client = {
+    send: async (cmd: unknown) => {
+      sent.push((cmd as object).constructor.name);
+      if (cmd instanceof GetObjectCommand) {
+        const body = objects.get(cmd.input.Key!);
+        if (!body) throw Object.assign(new Error("NoSuchKey"), { name: "NoSuchKey" });
+        let start = 0;
+        let end = body.length;
+        const range = cmd.input.Range;
+        const m = range && /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (m) {
+          if (m[1] === "") start = Math.max(0, body.length - Number(m[2]));
+          else {
+            start = Number(m[1]);
+            end = Math.min(body.length, Number(m[2]) + 1);
+          }
+        }
+        const bytes = body.subarray(start, end);
+        return {
+          Body: { transformToByteArray: async () => bytes, destroy: () => {} },
+          ContentLength: bytes.length,
+          ...(m && { ContentRange: `bytes ${start}-${end - 1}/${body.length}` }),
+        };
+      }
+      if (cmd instanceof ListObjectsV2Command) {
+        const keys = [...objects.keys()].filter((k) => k.startsWith(cmd.input.Prefix ?? "")).sort();
+        return { Contents: keys.map((Key) => ({ Key })), IsTruncated: false };
+      }
+      throw new Error(`refused: ${(cmd as object).constructor.name} is a write`);
+    },
+  };
+  return { client: client as unknown as S3Client, sent };
 }

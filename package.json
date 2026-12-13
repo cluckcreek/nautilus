@@ -17,6 +17,7 @@
     "test": "vitest run",
     "fuzz": "pnpm --filter @nautilus/core fuzz",
     "crash": "pnpm --filter @nautilus/testkit crash",
+    "gate": "vitest run --project restore-cli test/restore-gate.test.ts",
     "restore": "tsx --conditions=source packages/restore-cli/src/cli/main.ts",
     "cfn:lint": "sh infra/cloudformation/lint.sh",
     "vectors": "pnpm --filter @nautilus/format-vectors generate",

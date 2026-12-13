@@ -6,7 +6,8 @@
  * - names the target system can't hold, or that collide there, are renamed and reported;
  * - files are written to a temporary name opened without following symlinks, checked (chunk IDs
  *   and size), then renamed into place;
- * - symlinks are created last of all, as links with their stored target, or not at all.
+ * - symlinks are created last of all, as links with their stored target, or not at all, and the
+ *   mode and time of folders this restore made are set after them.
  * An existing file is kept, and the restored one written beside it as `name (restored).ext`,
  * unless `overwrite` is set. A failure on one file is reported and the restore carries on.
  */
@@ -117,6 +118,7 @@ export class Restorer {
   };
   readonly #o: Required<Omit<RestoreOptions, "log">> & { log: RestoreOptions["log"] | undefined };
   readonly #links: PendingLink[] = [];
+  readonly #folderMeta: { folder: Folder; entry: DirEntry }[] = [];
   /**
    * Everything this run created, by device and inode. A name that turns out to reach one of them
    * (the file system folds case, say, where the naming rules didn't expect it) is a collision:
@@ -205,6 +207,13 @@ export class Restorer {
         this.report.failed.push({ path: l.path, error: errText(e) });
       }
     }
+    // Queued children first (each folder is queued after its contents), and only folders that are
+    // still the ones made.
+    for (const { folder, entry } of this.#folderMeta.splice(0)) {
+      if ((await lstatOrNull(folder.path).then((s) => s && idOf(s))) !== folder.id) continue;
+      if (!isWindows) await chmod(folder.path, modeOf(entry, true)).catch(() => {});
+      await utimes(folder.path, timeOf(entry), timeOf(entry)).catch(() => {});
+    }
     return this.report;
   }
 
@@ -237,15 +246,9 @@ export class Restorer {
     try {
       await this.#children(e.tree!, e.ancestors, into.folder, path);
     } finally {
-      // Only folders this run made take the stored mode and time, after their contents (writing
-      // into a folder changes its mtime), and only if they're still the folder made.
-      if (
-        into.created &&
-        (await lstatOrNull(into.folder.path).then((s) => s && idOf(s))) === into.folder.id
-      ) {
-        if (!isWindows) await chmod(into.folder.path, modeOf(e, true)).catch(() => {});
-        await utimes(into.folder.path, timeOf(e), timeOf(e)).catch(() => {});
-      }
+      // Only folders this run made take the stored mode and time, in `finish`: after their contents
+      // and symlinks (writing into a folder changes its mtime; a read-only mode would stop links).
+      if (into.created) this.#folderMeta.push({ folder: into.folder, entry: e });
     }
   }
 
