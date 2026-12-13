@@ -4,8 +4,15 @@
  * fresh ones.
  */
 import { describe, expect, it } from "vitest";
-import { createVault, openVault, VAULT_JSON_KEY } from "@nautilus/core";
-import { crashRun, formatLog, scenarios, type RunResult, type Scenario } from "../src/index.js";
+import { createVault, openVault, VAULT_JSON_KEY, type ObjectStore } from "@nautilus/core";
+import {
+  cleanRun,
+  crashRun,
+  formatLog,
+  scenarios,
+  type RunResult,
+  type Scenario,
+} from "../src/index.js";
 
 const IN_PROCESS_SEEDS = Number(process.env.NAUTILUS_CRASH_SEEDS ?? 25);
 const PROCESS_SEEDS = Number(process.env.NAUTILUS_CRASH_PROCESS_SEEDS ?? 4);
@@ -76,3 +83,50 @@ describe("the harness catches crash-unsafe code", () => {
     expect([...kinds].sort()).toEqual(["crash-after", "crash-before"]);
   });
 });
+
+describe("backup scenarios exercise what they are for", () => {
+  it("backup-lock-expiry: without faults, the prune deletes the paused run's packs, and the run stops", async () => {
+    const clean = await cleanRun("backup-lock-expiry");
+    expect(clean.violation).toBeUndefined();
+    const [backup, pruner] = clean.outcomes;
+    expect(pruner!.reports.find((x) => "pruned" in x)?.pruned).toBeGreaterThan(0);
+    expect(backup!.status).toBe("error");
+    expect(backup!.error!.message).toMatch(/went missing/);
+  });
+
+  it("backup-under-exclusive: without faults, the run commits or is kept out by the lock", async () => {
+    const r = await cleanRun("backup-under-exclusive");
+    expect(r.violation).toBeUndefined();
+    const [backup] = r.outcomes;
+    expect(backup!.status === "ok" || backup!.error?.name === "LockedError").toBe(true);
+  });
+
+  it("the check finds a snapshot whose chunks no index file places", async () => {
+    // A broken engine: index files never reach the bucket, yet the snapshot is written.
+    const base = scenarios["backup-run"]!;
+    const noIndex: Scenario = {
+      ...base,
+      name: "backup-without-index",
+      run: (c) =>
+        base.run({
+          ...c,
+          store: dropping(c.store, (key) => key.startsWith("index/")),
+        }),
+    };
+    const r = await cleanRun(noIndex);
+    expect(r.violation).toMatch(/is in no live index entry/);
+  });
+});
+
+/** `store`, but writes of keys `drop` matches succeed without writing anything. */
+function dropping(store: ObjectStore, drop: (key: string) => boolean): ObjectStore {
+  return {
+    get: (k, o) => store.get(k, o),
+    getRange: (k, r) => store.getRange(k, r),
+    head: (k) => store.head(k),
+    putIfAbsent: async (k, b, o) => (drop(k) ? { etag: "dropped" } : store.putIfAbsent(k, b, o)),
+    putIfMatch: (k, b, e, o) => store.putIfMatch(k, b, e, o),
+    list: (p, o) => store.list(p, o),
+    delete: (k) => store.delete(k),
+  };
+}

@@ -58,6 +58,12 @@ const TYPED = new Set([
   "SlotDamagedError",
   "VaultExistsError",
   "OutcomeUnknownError",
+  "RequestRefusedError",
+  "LockedError",
+  "LockLostError",
+  "DeviceRevokedError",
+  "TreeReuseError",
+  "PackWriterError",
   "InjectedFailure",
 ]);
 const PROCESS_TIMEOUT_MS = 120_000;
@@ -115,9 +121,30 @@ export async function crashRun(
   return { ...(await execute(s, mode, plan)), seed, plan: text };
 }
 
+/** Runs `scenario` once with no faults at all. */
+export async function cleanRun(scenario: string | Scenario, mode: Mode = "in-process") {
+  const s = typeof scenario === "string" ? scenarios[scenario] : scenario;
+  if (!s) throw new Error(`unknown scenario ${String(scenario)}`);
+  return { ...(await execute(s, mode, () => undefined)), plan: "no fault" };
+}
+
 async function execute(s: Scenario, mode: Mode, plan: FaultPlan): Promise<RunResult> {
   const store = new MemoryStore();
   const ctx = await s.setup(store);
+  try {
+    return await executeIn(s, mode, plan, store, ctx);
+  } finally {
+    await s.teardown?.(ctx);
+  }
+}
+
+async function executeIn(
+  s: Scenario,
+  mode: Mode,
+  plan: FaultPlan,
+  store: MemoryStore,
+  ctx: Ctx,
+): Promise<RunResult> {
   const injector = new FaultInjector(store, plan);
   const outcomes = await (mode === "process"
     ? runProcesses(s, ctx, injector)
@@ -190,7 +217,8 @@ function runProcesses(s: Scenario, ctx: Ctx, injector: FaultInjector): Promise<O
           let done: Outcome | undefined;
           const child = fork(clientEntry, [], {
             serialization: "advanced",
-            execArgv: [],
+            // node:sqlite (the state database) warns that it is experimental, in every child.
+            execArgv: ["--disable-warning=ExperimentalWarning"],
             stdio: ["ignore", "inherit", "inherit", "ipc"],
           });
           const timer = setTimeout(() => child.kill("SIGKILL"), PROCESS_TIMEOUT_MS);

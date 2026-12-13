@@ -18,7 +18,7 @@ export {
   type OpName,
   type StoreOp,
 } from "./faulty-store.js";
-export { crashRun, formatLog, type Mode, type RunResult } from "./harness.js";
+export { cleanRun, crashRun, formatLog, type Mode, type RunResult } from "./harness.js";
 export {
   InvariantViolation,
   scenarios,
