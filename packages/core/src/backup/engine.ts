@@ -28,7 +28,9 @@
  * Memory: one folder listing per level of the tree being walked, the chunks of one file in flight,
  * and `uploads` packs being uploaded. Large files stream through the chunker.
  */
-import { rm } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { uptime } from "node:os";
+import { join } from "node:path";
 import { Chunker } from "../chunk/chunker.js";
 import { chunkId } from "../crypto/hash.js";
 import { NautilusError } from "../errors.js";
@@ -40,15 +42,23 @@ import type { ChunkType } from "../format/pack.js";
 import { encodeSnapshot, type SnapshotRoot } from "../format/snapshot.js";
 import {
   acquireLock,
+  LOCK_REFRESH_MS,
   LockLostError,
   type AcquireOptions,
   type HeldLock,
   type LockOptions,
 } from "../lock/lock.js";
-import { PackWriter, PackWriterError, uploadPack, type SpooledPack } from "../pack/writer.js";
+import {
+  PackWriter,
+  PackWriterError,
+  readSpooledPack,
+  uploadPack,
+  type SpooledPack,
+} from "../pack/writer.js";
 import { Scanner, type IssueReason, type ScannedDir } from "../scan/scanner.js";
 import type { BackupRoot, StateDb } from "../state/state-db.js";
 import type { ObjectStore } from "../store/object-store.js";
+import { RetryingStore, withRetry, type RetryOptions } from "../store/retrying-store.js";
 import { TreeBuilder, TreeReuseError, type FileContent } from "../tree/builder.js";
 import type { UnlockedVault } from "../vault/vault.js";
 
@@ -58,7 +68,14 @@ const INDEX_FILE_CHUNKS = 500_000;
 /** Packs uploaded before their index file is written, mid-run. */
 const INDEX_EVERY_PACKS = 256;
 
-export type BackupPhase = "starting" | "backing-up" | "indexing" | "committing" | "done";
+export type BackupPhase =
+  | "starting"
+  | "backing-up"
+  | "indexing"
+  | "committing"
+  | "done"
+  /** Storage can't be reached, or keeps failing: the run waits and tries again (see `retry`). */
+  | "paused";
 
 export interface BackupProgress {
   phase: BackupPhase;
@@ -71,6 +88,8 @@ export interface BackupProgress {
   newBytes: number;
   /** Packs uploaded. */
   packs: number;
+  /** While paused: failed tries in a row, the last error, and the wait before the next try. */
+  retry?: { failures: number; error: string; waitMs: number };
 }
 
 export interface BackupOptions {
@@ -92,6 +111,17 @@ export interface BackupOptions {
   lock?: AcquireOptions & Pick<LockOptions, "sleep" | "random">;
   /** Packs uploaded at once. Default 2. */
   uploads?: number;
+  /**
+   * How requests that fail transiently (network, throttling, server errors) are tried again. By
+   * default without limit, waiting up to a minute between tries, so a lost network pauses the run
+   * (phase "paused") until it's back or the run is cancelled. `false`: no retries (tests).
+   */
+  retry?: false | Pick<RetryOptions, "baseMs" | "maxMs" | "attempts" | "sleep" | "random">;
+  /**
+   * Fires "wake" when the computer wakes from sleep (Electron's powerMonitor "resume"): the lock
+   * may have expired meanwhile, so it is checked (and vault.json re-read) before the next write.
+   */
+  wake?: EventTarget;
   /** Tests only. */
   test?: {
     packTargetBytes?: number;
@@ -144,34 +174,46 @@ async function listPackNames(store: ObjectStore): Promise<Set<string>> {
 /** Uploads closed packs, a few at a time, so spooling waits when uploads fall behind. */
 class Uploader {
   readonly #store: ObjectStore;
+  readonly #state: StateDb;
+  readonly #runId: number;
   readonly #max: number;
   readonly #inFlight = new Set<Promise<void>>();
   readonly #onDone: (p: SpooledPack, seq: number) => void | Promise<void>;
   #error: unknown;
   /** Packs handed over so far: each pack's number is its place in the order packs closed. */
   #seq = 0;
-  /** Packs closed but not yet uploaded: their spool files are removed if the run fails. */
-  readonly pending = new Set<SpooledPack>();
-
   constructor(
     store: ObjectStore,
+    state: StateDb,
+    runId: number,
     max: number,
     onDone: (p: SpooledPack, seq: number) => void | Promise<void>,
   ) {
     this.#store = store;
+    this.#state = state;
+    this.#runId = runId;
     this.#max = max;
     this.#onDone = onDone;
   }
 
+  /**
+   * Uploads closed packs. Each is recorded in the state database first, and its spool file kept
+   * until it's uploaded, so a run that stops for any reason leaves it to the next (M1-10).
+   */
   async push(packs: readonly SpooledPack[]): Promise<void> {
-    // Every pack handed over is tracked first, so a failure can't leave its spool file behind.
-    for (const p of packs) this.pending.add(p);
+    this.#state.transaction(() => {
+      for (const p of packs) {
+        const name = Buffer.from(p.name, "hex");
+        if (!this.#state.getPack(name))
+          this.#state.addSpooledPack({ name, runId: this.#runId, spoolPath: p.path, size: p.size });
+      }
+    });
     for (const p of packs) {
       this.#throwIfFailed();
       const seq = this.#seq++;
       const run = uploadPack(this.#store, p)
         .then(async () => {
-          this.pending.delete(p);
+          this.#state.packUploaded(Buffer.from(p.name, "hex"), p.chunks);
           await rm(p.path, { force: true }).catch(() => {});
           await this.#onDone(p, seq);
         })
@@ -211,28 +253,75 @@ export async function runBackup(
   const now = o.now ?? Date.now;
   const keys = vault.keys;
   const progress: BackupProgress = { phase: "starting", files: 0, bytes: 0, newBytes: 0, packs: 0 };
+  /** The phase a pause interrupted, and when it began. */
+  let pausedFrom: BackupPhase | null = null;
+  let pausedSince = 0;
+  /** Set by a wake from sleep (or a long pause): check the lock and vault.json before writing. */
+  let woke = false;
   const emit = (phase: BackupPhase, root?: Uint8Array) => {
+    if (pausedFrom && phase !== "paused") {
+      // A new phase while paused (another request got through): no longer paused.
+      pausedFrom = null;
+      delete progress.retry;
+    }
     progress.phase = phase;
     if (root) progress.root = root;
     o.onProgress?.({ ...progress });
   };
+  const retry: RetryOptions | null =
+    o.retry === false
+      ? null
+      : {
+          ...o.retry,
+          ...(o.signal ? { signal: o.signal } : {}),
+          onWait: ({ failures, error, waitMs }) => {
+            if (!pausedFrom) pausedSince = Date.now();
+            pausedFrom ??= progress.phase;
+            progress.retry = { failures, error: error.message, waitMs };
+            emit("paused");
+          },
+          onRecovered: () => {
+            // Paused long enough for the lock to have lapsed: check it, as after a sleep.
+            if (pausedFrom && Date.now() - pausedSince >= LOCK_REFRESH_MS) woke = true;
+            if (pausedFrom) emit(pausedFrom);
+          },
+        };
+  store = retry ? new RetryingStore(store, retry) : store;
 
   let lastCheck = 0;
   const checkVault = async () => {
-    await vault.refresh();
+    await (retry ? withRetry(() => vault.refresh(), retry) : vault.refresh());
     const me = vault.body.devices.find((d) => sameBytes(d.id, o.device));
     if (!me) throw new DeviceRevokedError("this device isn't in the vault's device list");
     if (me.revoked !== undefined) throw new DeviceRevokedError("this device has been revoked");
     lastCheck = now();
   };
-  /** Before each write: stops on cancellation, and re-checks vault.json when it's due. */
+  const onWake = () => (woke = true);
+  o.wake?.addEventListener("wake", onWake);
+  /** Set once the run is under way: takes the lock again if it was lost, or throws. */
+  let regain: (() => Promise<void>) | undefined;
+  /**
+   * Before each write: stops on cancellation, re-checks vault.json when it's due, and after a
+   * sleep checks the lock first.
+   */
   const checkpoint = async () => {
     o.signal?.throwIfAborted();
+    if (woke && regain) {
+      woke = false;
+      lastCheck = -Infinity;
+      await regain();
+    }
     if (now() - lastCheck >= (o.vaultCheckMs ?? VAULT_CHECK_MS)) await checkVault();
   };
 
   emit("starting");
-  await checkVault();
+  const releaseSpool = await claimSpool(o.spoolDir);
+  try {
+    await checkVault();
+  } catch (e) {
+    await releaseSpool();
+    throw e;
+  }
   const lockOpts: LockOptions = {
     store,
     meta: keys.meta,
@@ -242,7 +331,13 @@ export async function runBackup(
     ...(o.lock?.sleep ? { sleep: o.lock.sleep } : {}),
     ...(o.lock?.random ? { random: o.lock.random } : {}),
   };
-  let lock: HeldLock = await acquireLock(lockOpts, "shared", "backup", o.lock);
+  let lock: HeldLock;
+  try {
+    lock = await acquireLock(lockOpts, "shared", "backup", o.lock);
+  } catch (e) {
+    await releaseSpool();
+    throw e;
+  }
   let runId: number | undefined;
   let writer: PackWriter | undefined;
   let uploader: Uploader | undefined;
@@ -290,6 +385,7 @@ export async function runBackup(
         // Only now do these chunks count as stored for later runs.
         state.transaction(() => {
           for (const p of group) state.putChunks(p.pack, p.chunks);
+          state.packsIndexed(group.map((p) => p.pack));
         });
       }
     };
@@ -298,7 +394,7 @@ export async function runBackup(
     // stored (and its folder may be reused by a later run) only once everything below it does.
     const uploaded = new Map<number, IndexPack>();
     let nextToIndex = 0;
-    const up = new Uploader(store, o.uploads ?? 2, async (p, seq) => {
+    const up = new Uploader(store, state, runId, o.uploads ?? 2, async (p, seq) => {
       uploaded.set(seq, { pack: Buffer.from(p.name, "hex"), chunks: p.chunks });
       runPacks.add(p.name);
       progress.packs++;
@@ -323,6 +419,22 @@ export async function runBackup(
     const present = await listPackNames(store);
     state.forgetPacks(state.cachedPacks().filter((p) => !present.has(hexOf(p))));
 
+    // What an earlier run that stopped left behind (M1-10): packs it uploaded but never indexed,
+    // and packs still in the spool. They're uploaded and indexed before anything else, so their
+    // chunks count as stored and the files they hold aren't read again.
+    for (const r of state.unindexedPacks()) {
+      if (present.has(hexOf(r.name))) unindexed.push({ pack: r.name, chunks: r.chunks });
+      else state.dropPack(r.name); // pruned since
+    }
+    const resumed = await resumeSpool(o.spoolDir, state, present, keys, vault.vaultId);
+    if (resumed.length || unindexed.length) {
+      for (const p of unindexed) runPacks.add(hexOf(p.pack));
+      await up.push(resumed);
+      await up.drain();
+      await indexing;
+      await writeIndex();
+    }
+
     /** True if the vault holds this chunk (in an indexed pack), or this run has stored it. */
     const stored = (id: Uint8Array): boolean => w.has(id) || state.getChunk(id) !== null;
     const allStored = (ids: Uint8Array[] | null | undefined): boolean =>
@@ -344,6 +456,43 @@ export async function runBackup(
         throw e;
       }
       return id;
+    };
+
+    /**
+     * Checks the lock is held. If it was lost (asleep past its expiry, say), a prune may have run:
+     * takes a new lock, and goes on only if no pack has gone since the run began, since the
+     * snapshot may name any of them through reused folders and unchanged files (spec §11.4).
+     * Index files that cover older packs are kept by prune's compaction rule (§8.3); this run's
+     * own are checked here. Strict on purpose: a prune of packs this snapshot never named also
+     * stops the run, and the next run starts afresh.
+     */
+    regain = async () => {
+      try {
+        await lock.verifyHeld();
+        return;
+      } catch (e) {
+        if (!(e instanceof LockLostError)) throw e;
+      }
+      await lock.release().catch(() => {});
+      lock = await acquireLock(lockOpts, "shared", "backup", o.lock);
+      lock.startRefreshing();
+      // Uploads may still be landing: what they finish meanwhile is checked again at the commit.
+      lostMidRun = true;
+      await stillThere([...present, ...runPacks]);
+      await lock.verifyHeld();
+    };
+    let lostMidRun = false;
+    /** Throws unless these packs, and this run's index files, are all in the vault. */
+    const stillThere = async (need: string[]) => {
+      const packs = await listPackNames(store);
+      for (const p of need)
+        if (!packs.has(p))
+          throw new NautilusError(
+            `pack ${p} went missing while the lock was lost; nothing committed`,
+          );
+      for (const n of indexNames)
+        if (!(await store.head(indexKey(n))))
+          throw new NautilusError(`index file ${n} went missing while the lock was lost`);
     };
 
     const snapshotRoots: SnapshotRoot[] = [];
@@ -491,30 +640,9 @@ export async function runBackup(
     // Step 6: the commit.
     emit("committing");
     o.signal?.throwIfAborted();
-    try {
-      await lock.verifyHeld();
-    } catch (e) {
-      if (!(e instanceof LockLostError)) throw e;
-      // Asleep past the lock's expiry, say: a prune may have run. Take a new lock, and commit only
-      // if no pack has gone since the run began: the snapshot may name any of them, through
-      // reused folders and unchanged files (spec §11.4). Index files that cover older packs are
-      // kept by prune's compaction rule (§8.3); this run's own are checked here.
-      // Strict on purpose: a prune of packs this snapshot never named also stops the commit,
-      // and the next run starts afresh.
-      await lock.release().catch(() => {});
-      lock = await acquireLock(lockOpts, "shared", "backup", o.lock);
-      lock.startRefreshing();
-      const packs = await listPackNames(store);
-      for (const p of [...present, ...runPacks])
-        if (!packs.has(p))
-          throw new NautilusError(
-            `pack ${p} went missing while the lock was lost; nothing committed`,
-          );
-      for (const n of indexNames)
-        if (!(await store.head(indexKey(n))))
-          throw new NautilusError(`index file ${n} went missing while the lock was lost`);
-      await lock.verifyHeld();
-    }
+    await regain();
+    // The lock was lost during the run, while uploads went on: every pack must be there now.
+    if (lostMidRun) await stillThere([...present, ...runPacks]);
     await checkVault();
 
     const parent = state.lastSnapshot(o.device);
@@ -551,15 +679,103 @@ export async function runBackup(
       issueCount,
     };
   } catch (e) {
+    // Closed packs stay in the spool, recorded, for the next run; only the open one goes.
     await writer?.abort().catch(() => {});
     await uploader?.drain().catch(() => {});
-    for (const p of uploader?.pending ?? []) await rm(p.path, { force: true }).catch(() => {});
     if (runId !== undefined) state.finishRun(runId, o.signal?.aborted ? "cancelled" : "failed");
     throw e;
   } finally {
+    o.wake?.removeEventListener("wake", onWake);
     chunker?.dispose();
     await lock.release().catch(() => {});
+    await releaseSpool();
   }
+}
+
+/**
+ * One run at a time per spool folder: the next run resumes what's in it, so two at once would
+ * take each other's packs. A file names the process holding it and when the computer booted; one
+ * left by a process that has ended, or from before a restart (its process ID may be anyone's
+ * now), is taken over.
+ */
+async function claimSpool(dir: string): Promise<() => Promise<void>> {
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, "nautilus-run.lock");
+  const booted = () => Math.round((Date.now() - uptime() * 1000) / 60_000); // minutes
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      await writeFile(path, `${process.pid} ${booted()}`, { flag: "wx" });
+      return () => rm(path, { force: true }).catch(() => {});
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const [pid, boot] = (await readFile(path, "utf8").catch(() => "")).split(" ").map(Number);
+    const thisBoot = boot !== undefined && Math.abs(boot - booted()) <= 2;
+    if (pid! > 0 && thisBoot && (pid === process.pid || alive(pid!)))
+      throw new NautilusError(`another backup run (process ${pid}) is using ${dir}`);
+    await rm(path, { force: true });
+  }
+  throw new NautilusError(`couldn't claim ${dir} for this run`);
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * The packs in the spool that an earlier run closed but never uploaded: each is checked (every
+ * record opens and matches its ID) and returned for upload. Unfinished `.partial` files, packs
+ * that don't check, and packs the vault already holds through an index are deleted.
+ */
+async function resumeSpool(
+  spoolDir: string,
+  state: StateDb,
+  present: ReadonlySet<string>,
+  keys: UnlockedVault["keys"],
+  vaultId: Uint8Array,
+): Promise<SpooledPack[]> {
+  const paths = new Map<string, string>(); // name to spool file
+  for (const r of state.spooledPacks())
+    if (r.spoolPath) paths.set(hexOf(r.name), r.spoolPath);
+    else state.dropPack(r.name);
+  let files: string[] = [];
+  try {
+    files = await readdir(spoolDir);
+  } catch {
+    // no spool folder: nothing left
+  }
+  for (const f of files) {
+    const m = /^([0-9a-f]{64})\.pack(\.partial)?$/.exec(f);
+    if (!m) continue;
+    const path = join(spoolDir, f);
+    if (m[2]) await rm(path, { force: true }).catch(() => {});
+    else if (!paths.has(m[1]!)) paths.set(m[1]!, path);
+  }
+  const out: SpooledPack[] = [];
+  for (const [name, path] of paths) {
+    const record = state.getPack(Buffer.from(name, "hex"));
+    // Closed after its record was indexed (a crash before the file went): already stored.
+    const stale = !record && present.has(name);
+    let pack: SpooledPack | undefined;
+    if (!stale)
+      try {
+        pack = await readSpooledPack(path, keys, vaultId, { checkRecords: true });
+        if (pack.name !== name) pack = undefined;
+      } catch {
+        pack = undefined;
+      }
+    if (pack && record?.state !== "uploaded") out.push(pack);
+    else {
+      await rm(path, { force: true }).catch(() => {});
+      if (record?.state === "spooled") state.dropPack(record.name);
+    }
+  }
+  return out;
 }
 
 /** A root's path as a snapshot stores it: text if it's UTF-8, else bytes (spec §10). */

@@ -181,6 +181,7 @@ export { checkByteRange } from "./store/object-store.js";
 export { MemoryStore } from "./store/memory-store.js";
 export { S3Store, type S3StoreOptions, type AwsCredentials } from "./store/s3-store.js";
 export { putImmutable } from "./store/immutable.js";
+export { RetryingStore, withRetry, type RetryOptions } from "./store/retrying-store.js";
 export { sha256Base64 } from "./store/checksum.js";
 
 export {

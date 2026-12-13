@@ -162,6 +162,9 @@ async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   }
 }
 
+/** Wakes from sleep, for backup runs (runBackup's `wake`, M1-10) to check their lock. */
+export const wakeEvents = new EventTarget();
+
 const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults[M]> } = {
   async configure(c) {
     lock();
@@ -243,6 +246,10 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
 
   async lock() {
     lock();
+  },
+
+  async wake() {
+    wakeEvents.dispatchEvent(new Event("wake"));
   },
 };
 

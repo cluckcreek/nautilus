@@ -194,7 +194,7 @@ describe("backup engine (M1-09)", () => {
     expect(await keys(t.store, "locks/")).toEqual([]);
   });
 
-  it("can be cancelled: nothing committed, no spool files, the lock released", async () => {
+  it("can be cancelled: nothing committed, no unfinished spool files, the lock released", async () => {
     const t = await setup();
     const ac = new AbortController();
     await expect(
@@ -207,9 +207,11 @@ describe("backup engine (M1-09)", () => {
     ).rejects.toThrow();
     expect(await keys(t.store, "snapshots/")).toEqual([]);
     expect(await keys(t.store, "locks/")).toEqual([]);
-    expect(readdirSync(t.spoolDir)).toEqual([]);
-    // The next run starts afresh and commits.
+    // Closed packs wait in the spool for the next run (M1-10); never a half-written one.
+    expect(readdirSync(t.spoolDir).filter((n) => !/^[0-9a-f]{64}\.pack$/.test(n))).toEqual([]);
+    // The next run uploads them and commits.
     const r = await t.run();
+    expect(readdirSync(t.spoolDir)).toEqual([]);
     expect(await t.restore(r.snapshot)).toEqual(readDisk(t.src));
   });
 

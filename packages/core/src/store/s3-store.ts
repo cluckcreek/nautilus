@@ -14,6 +14,7 @@ import {
   NautilusError,
   NotFoundError,
   RequestRefusedError,
+  TransientError,
 } from "../errors.js";
 import {
   OCTET_STREAM,
@@ -67,6 +68,32 @@ function sizeFrom416(e: unknown): string {
   return m ? `, which has ${m[1]} bytes` : "";
 }
 
+/** Errors of the connection itself, raised before any HTTP answer arrived. */
+const NETWORK = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EHOSTUNREACH",
+  "TimeoutError",
+  "RequestTimeout",
+  "RequestTimeoutException",
+  "NetworkingError",
+]);
+function isNetworkError(e: unknown): boolean {
+  const x = e as { name?: string; code?: string; cause?: unknown };
+  return (
+    NETWORK.has(x?.name ?? "") ||
+    NETWORK.has(x?.code ?? "") ||
+    (x?.cause !== undefined && x.cause !== e && isNetworkError(x.cause))
+  );
+}
+
 function mapError(e: unknown, key: string): never {
   const err = e as AwsError;
   const code = err?.name ?? err?.Code;
@@ -81,7 +108,15 @@ function mapError(e: unknown, key: string): never {
   // A 4xx answer to the only attempt proves nothing was written. After an SDK retry it doesn't:
   // an earlier attempt may have landed. 408 and 429 ask to try again, so they prove nothing either.
   const refused = s !== undefined && s >= 400 && s < 500 && s !== 408 && s !== 429 && s !== 409;
-  const E = refused && err.$metadata?.attempts === 1 ? RequestRefusedError : NautilusError;
+  // No answer because of the network, a timeout, throttling or a server error: worth trying again.
+  // (No answer for another reason, such as missing credentials, isn't.)
+  const transient = s === undefined ? isNetworkError(e) : s >= 500 || s === 408 || s === 429;
+  const E =
+    refused && err.$metadata?.attempts === 1
+      ? RequestRefusedError
+      : transient
+        ? TransientError
+        : NautilusError;
   throw new E(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
 }
 

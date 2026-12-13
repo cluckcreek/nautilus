@@ -89,6 +89,18 @@ const MIGRATIONS: readonly string[] = [
   `,
   // 2: a folder's tree page IDs, so a folder that wasn't walked can reuse them (M1-08).
   `ALTER TABLE files ADD COLUMN tree BLOB;`,
+  // 3: the chunks of packs uploaded but not yet in an index file, so a later run can index them
+  // without the spool file (M1-10).
+  `
+  CREATE TABLE pack_chunks (
+    pack BLOB NOT NULL REFERENCES packs(name) ON DELETE CASCADE,
+    id BLOB NOT NULL,
+    type INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    length INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX pack_chunks_pack ON pack_chunks(pack);
+  `,
 ];
 
 /** The schema version this code writes. */
@@ -598,6 +610,59 @@ export class StateDb {
 
   markPackUploaded(name: Uint8Array): void {
     this.#stmt("UPDATE packs SET state = 'uploaded', spool_path = NULL WHERE name = ?").run(name);
+  }
+
+  /**
+   * A spooled pack is in the vault: its chunks are kept here until an index file lists them
+   * (`packsIndexed`), and the spool file may go.
+   */
+  packUploaded(name: Uint8Array, locs: readonly ChunkLoc[]): void {
+    const ins = this.#stmt(
+      "INSERT INTO pack_chunks (pack, id, type, offset, length) VALUES (?, ?, ?, ?, ?)",
+    );
+    this.transaction(() => {
+      this.markPackUploaded(name);
+      this.#stmt("DELETE FROM pack_chunks WHERE pack = ?").run(name);
+      for (const l of locs) ins.run(name, checkId(l.id), l.type, l.offset, l.length);
+    });
+  }
+
+  /** Packs uploaded but not yet in an index file, with their chunks, oldest first. */
+  unindexedPacks(): { name: Uint8Array; chunks: ChunkLoc[] }[] {
+    const chunks = this.#stmt(
+      "SELECT id, type, offset, length FROM pack_chunks WHERE pack = ? ORDER BY offset",
+    );
+    return this.#stmt("SELECT name FROM packs WHERE state = 'uploaded' ORDER BY created, name")
+      .all()
+      .map((r) => ({
+        name: bytes(r.name),
+        chunks: chunks.all(bytes(r.name)).map((c) => ({
+          id: bytes(c.id),
+          type: num(c.type) as ChunkType,
+          offset: num(c.offset),
+          length: num(c.length),
+        })),
+      }));
+  }
+
+  /** Index files now list these packs (their chunks are in the chunk cache): no more to do. */
+  packsIndexed(names: Iterable<Uint8Array>): void {
+    const del = this.#stmt("DELETE FROM packs WHERE name = ?");
+    this.transaction(() => {
+      for (const n of names) del.run(n);
+    });
+  }
+
+  /**
+   * Forgets a pack that will never be uploaded or indexed (its spool file is gone or bad, or it was
+   * pruned). A later pack of its run may hold tree pages naming its chunks, so, as in
+   * `forgetPacks`, every folder's stored tree is forgotten too.
+   */
+  dropPack(name: Uint8Array): void {
+    this.transaction(() => {
+      this.#stmt("DELETE FROM packs WHERE name = ?").run(name);
+      this.#stmt("UPDATE files SET tree = NULL WHERE tree IS NOT NULL").run();
+    });
   }
 
   getPack(name: Uint8Array): PackRecord | null {
