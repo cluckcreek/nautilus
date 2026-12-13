@@ -30,7 +30,7 @@ import {
 import { subscribe } from "@parcel/watcher";
 import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
   FlaggedFile,
   RestoreResult,
@@ -270,7 +270,7 @@ function rootsInfo(db: StateDb): RootsInfo {
 /** True if `p` is `dir` or inside it. */
 function within(dir: string, p: string): boolean {
   const r = relative(dir, p);
-  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+  return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
 }
 
 /** Adds a folder to back up: one main's dialog gave, so an absolute path to a folder. */
