@@ -3,12 +3,12 @@
 M0 is complete only when this record shows a signed-off review of `v1.md` at a frozen tag, and
 nightly fuzzing has passed 7 runs in a row.
 
-| Field                      | Value                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`, Review 5 commit `9f35385`.                                                                                                                                                                                                                                |
-| Reviewer(s)                | Reviews 1–5: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                                                                                                     |
-| Review dates               | Review 1: 2026-12-11. Reviews 2–5: 2026-12-12                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**; both new findings (37, 38) were addressed the same day. Review 5: **no new findings**. Not signed off: v1 still needs an independent review. |
+| Field                      | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec revision under review | _not yet frozen_ (tag `format-v1-rc1`). Review 1 read `v1.md` and the code at commit `467f491`. Review 2 read commit `e226ec0`, Review 3 commit `7b5d90e`, Review 4 commit `a637b04`, Review 5 commit `9f35385`.                                                                                                                                                                                                                                                                                                                             |
+| Reviewer(s)                | Reviews 1–5: Claude Opus 5.5 (AI model), which also wrote the fixes. None is the independent sign-off the M0 gate asks for.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Review dates               | Review 1: 2026-12-11. Reviews 2–5: 2026-12-12                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Outcome                    | Review 1: **changes requested**; all 13 findings were addressed on 2026-12-12. Review 2: **changes requested**; all 14 new findings (14–27) were addressed the same day. Review 3: **changes requested**; all 9 new findings (28–36) were addressed the same day. Review 4: **changes requested**; both new findings (37, 38) were addressed the same day. Review 5: **no new findings**. M1 follow-ups (2026-12-13): findings 39 and 40, fixed in the spec without a breaking change. Not signed off: v1 still needs an independent review. |
 
 ## Scope given to reviewers
 
@@ -1044,27 +1044,38 @@ findings, `vectors:verify` 309/309, `vectors:crosscheck` 321/321.
 
 ## M1 follow-ups (2026-12-13)
 
-Not a review pass. These are places where writing the M1 backup engine, restore and the independent
-CLI (`packages/restore-cli`) found `v1.md` less precise than the code. Each was fixed in the spec
-without a breaking change: every reader already behaved as the fixed text says, and no writer could
-produce what it now rejects. Vectors now pin each down, and core, the CLI's reader and the Python
-cross-check (`tools/format-vectors/crosscheck`) all pass them.
+Not a review pass. Writing the M1 backup engine, restore and the independent CLI
+(`packages/restore-cli`) found two places where `v1.md` is less precise than the code. Both were
+fixed in the spec by Claude Opus 5.5 without a breaking change: core and the CLI's reader already
+behaved as the fixed text says, and no writer could produce what it now rejects. The Python
+cross-check (`tools/format-vectors/crosscheck`) needed one change, under 40. New vectors pin both
+down, and all three readers pass them. The independent review should cover these changes too.
+
+| #   | Section    | Finding                                                         | Severity | Format | Resolution          |
+| --- | ---------- | --------------------------------------------------------------- | -------- | ------ | ------------------- |
+| 39  | §3, §10    | A negative `time-ms` is allowed by the text, refused by readers | Low      | No     | Fixed (§3), vectors |
+| 40  | §8.2, §8.3 | Nothing says a `chunk-loc` must be long enough to be a record   | Low      | No     | Fixed, vectors      |
 
 ### 39. Negative times (Low)
 
-§3 said CBOR times are "integers", which allows a negative `time-ms`. All three readers already
-rejected one, as every codec checks these fields as `uint`. A reader written from the text alone
-could accept a snapshot dated before 1970 that the others refuse, so they would list different
-snapshots for the same bucket. Fix: `time-ms = uint`, and readers MUST reject a negative one
-(**FormatError**). New vectors: `pack.json` → `malformedSnapshots`, which also covers the other
-§10 rules (missing fields, empty `roots` and `tree`, wrong ID lengths, a tag that isn't text,
-negative stats). File timestamps (`timespec`) keep signed seconds.
+§3 said CBOR times are "integers", which allows a negative `time-ms`. Every reader already rejected
+one, as each codec checks these fields as `uint` (snapshots, the vault body, locks). A reader written
+from the text alone could accept a snapshot dated before 1970 that the others refuse, so readers
+would list different snapshots for the same bucket. Fix: `time-ms = uint`, and readers MUST reject a
+negative one (**FormatError**). File timestamps (`timespec`) keep signed seconds. New vectors:
+`pack.json` → `malformedSnapshots`, which also cover §10's other rules (missing fields, empty
+`roots` and `tree`, wrong ID lengths, a tag that isn't text, negative stats), each breaking one rule
+of an otherwise valid snapshot.
 
 ### 40. Records too short to be envelopes (Low)
 
-§8.2 didn't say what a reader does with a `chunk-loc` whose length is under 41 bytes (the shortest
-envelope, 43 bytes, less the two bytes a record leaves off). §6.2 step 1 rejects such an envelope
-once a record is opened, but a reader that only checks the trailer (to rebuild the index, §8.3)
-would accept it. Core and the CLI already rejected it while parsing the trailer. Fix: readers MUST
-reject such a record before opening any. The vector `pack.json` → `malformed` → "record too short to
-be one" already covered it.
+§8.2 and §8.3 didn't say what a reader does with a `chunk-loc` whose length is under 41 bytes (the
+shortest envelope, 43 bytes, less the two bytes a record leaves off). §6.2 step 1 rejects such an
+envelope once the record is opened, but a reader that only reads a trailer or an index file, to
+rebuild or merge the index, would accept it. Core and the CLI already rejected it while parsing.
+The cross-check opened each record as it went through the trailer, so with a damaged first record
+and a short third one it reported AuthError instead. Fix: readers MUST reject a trailer or index
+file listing such a `chunk-loc` before opening any record (§8.2), and §8.3 says index files follow
+§8.2's rules. The cross-check now checks every `chunk-loc` first, and parses index files. Vectors:
+`pack.json` → `malformed` → "record too short to be one" (already there) and the new
+`malformedIndexes`.

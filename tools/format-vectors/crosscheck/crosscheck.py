@@ -504,11 +504,14 @@ def read_pack(pack, name, keys, vault_id):
     trailer = cbor_body(open_envelope(pack[start:-4], 0x20, keys["meta"], vault_id, name))
     chunks, end = {}, 0
     need(isinstance(trailer.get("chunks"), list) and trailer["chunks"], "trailer chunks")
+    # Every record's place is checked before any is opened (§8.2).
     for loc in trailer["chunks"]:
-        need(isinstance(loc, list) and len(loc) == 4, "chunk-loc")
+        chunk_loc(loc)
         id_, type_, offset, length = loc
-        raw(id_, 32), uint(type_), uint(offset), uint(length)
         need(offset == end and offset + length <= start, "record position")
+        end = offset + length
+    need(end == start, "bytes before the trailer")
+    for id_, type_, offset, length in trailer["chunks"]:
         end = offset + length
         if type_ not in MAX_PAYLOAD:
             raise UnsupportedError("record type")
@@ -516,8 +519,36 @@ def read_pack(pack, name, keys, vault_id):
         env = bytes([1, type_]) + pack[offset:end]
         key = keys["data" if type_ == 0x10 else "meta"]
         chunks[id_] = open_envelope(env, type_, key, vault_id, f"chunk/{id_.hex()}", keys["chunkId"])
-    need(end == start, "bytes before the trailer")
     return chunks
+
+
+MIN_RECORD = 2 + 24 + 16 + 1 - 2  # the shortest envelope (§6.2) less its first two bytes
+
+
+def chunk_loc(loc):
+    need(isinstance(loc, list) and len(loc) == 4, "chunk-loc")
+    id_, type_, offset, length = loc
+    raw(id_, 32), uint(type_), uint(offset), uint(length)
+    need(length >= MIN_RECORD, "record too short")
+
+
+def parse_index(payload):
+    """An index file payload (§8.3)."""
+    x = cbor_body(payload)
+
+    def index_pack(p):
+        record(p)
+        raw(p.get("pack"), 32)
+        need(list_of(p.get("chunks"), chunk_loc), "no chunks")
+        end = 0
+        for _, _, offset, length in p["chunks"]:
+            need(offset >= end, "records out of order or overlapping")
+            end = offset + length
+
+    list_of(x.get("packs"), index_pack)
+    if "supersedes" in x:
+        list_of(x["supersedes"], lambda n: raw(n, 32))
+    return x
 
 
 def file_chunks(e, load):
@@ -689,6 +720,9 @@ def main():
     for kind, type_ in (("index", 0x30), ("snapshot", 0x40)):
         c = pk[kind]
         check(kind, lambda: open_envelope(h(c["envelope"]), type_, keys["meta"], vid, c["key"]).hex() == c["payload"])
+    check("index parses", lambda: parse_index(h(pk["index"]["payload"])) is not None)
+    for c in pk["malformedIndexes"]:
+        check(f"index {c['label']}", lambda: parse_index(h(c["payload"])), c["error"])
     for c in pk["malformedSnapshots"]:
         check(f"snapshot {c['label']}", lambda: parse_snapshot(h(c["payload"])), c["error"])
     root = parse_snapshot(h(pk["snapshot"]["payload"]))["roots"][0]

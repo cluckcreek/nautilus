@@ -133,6 +133,29 @@
       "error": "FormatError"
     }
   ],
+  "malformedIndexesNote": "Index file payloads (§8.3) that readers must reject with the given class when parsing them.",
+  "malformedIndexes": [
+    {
+      "label": "record of 40 bytes",
+      "payload": "a2617601657061636b7381a2647061636b58202926287555ea44f977a6f0602c61417a9eeef6ed8e899653002c0e0b5d4e7fdf666368756e6b7383845820945bbf9b3b1a5553f9be784d33b49faf2445e62e5327d48998727d4b3ddb457c1000190400845820766d496defe30ddbe7abc1ec1bd573ed1efeb2d7bfc8a879640bf19886e9813510190400190400845820ba4f57b3db0272da75c191af15466d922fc4875993b1195df8eb41c8ce5a134c111908001828",
+      "error": "FormatError"
+    },
+    {
+      "label": "records out of offset order",
+      "payload": "a2617601657061636b7381a2647061636b58202926287555ea44f977a6f0602c61417a9eeef6ed8e899653002c0e0b5d4e7fdf666368756e6b7383845820ba4f57b3db0272da75c191af15466d922fc4875993b1195df8eb41c8ce5a134c11190800190400845820766d496defe30ddbe7abc1ec1bd573ed1efeb2d7bfc8a879640bf19886e9813510190400190400845820945bbf9b3b1a5553f9be784d33b49faf2445e62e5327d48998727d4b3ddb457c1000190400",
+      "error": "FormatError"
+    },
+    {
+      "label": "no chunks",
+      "payload": "a2617601657061636b7381a2647061636b58202926287555ea44f977a6f0602c61417a9eeef6ed8e899653002c0e0b5d4e7fdf666368756e6b7380",
+      "error": "FormatError"
+    },
+    {
+      "label": "pack name of 31 bytes",
+      "payload": "a2617601657061636b7381a2647061636b581f2926287555ea44f977a6f0602c61417a9eeef6ed8e899653002c0e0b5d4e7f666368756e6b7383845820945bbf9b3b1a5553f9be784d33b49faf2445e62e5327d48998727d4b3ddb457c1000190400845820766d496defe30ddbe7abc1ec1bd573ed1efeb2d7bfc8a879640bf19886e9813510190400190400845820ba4f57b3db0272da75c191af15466d922fc4875993b1195df8eb41c8ce5a134c11190800190400",
+      "error": "FormatError"
+    }
+  ],
   "malformedSnapshotsNote": "Snapshot payloads (§10) that readers must reject with the given class when parsing them.",
   "malformedSnapshots": [
     {

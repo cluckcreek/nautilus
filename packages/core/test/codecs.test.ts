@@ -142,6 +142,11 @@ describe("pack.json", () => {
     expect(encodeIndexFile(idx).equals(payload)).toBe(true);
   });
 
+  for (const c of pk.malformedIndexes)
+    it(`rejects an index file with ${c.label}`, async () => {
+      expect(await errorName(() => parseIndexFile(Buffer.from(c.payload, "hex")))).toBe(c.error);
+    });
+
   for (const c of pk.malformedSnapshots)
     it(`rejects a snapshot with ${c.label}`, async () => {
       expect(await errorName(() => parseSnapshot(Buffer.from(c.payload, "hex")))).toBe(c.error);

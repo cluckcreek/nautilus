@@ -1592,10 +1592,27 @@ function pack() {
   ];
 
   const indexKey = `index/${hex(det("index-name", 32))}`;
-  const indexPayload = cbor({
-    v: 1,
-    packs: [{ pack: Buffer.from(packName, "hex"), chunks: locs }],
+  const indexPack = { pack: Buffer.from(packName, "hex"), chunks: locs };
+  const indexPayload = cbor({ v: 1, packs: [indexPack] });
+  const badIndex = (label: string, pack: Record<string, unknown>) => ({
+    label,
+    payload: hex(cbor({ v: 1, packs: [pack] })),
+    error: "FormatError",
   });
+  const lastLoc = locs.at(-1)!;
+  const malformedIndexes = [
+    // 41 bytes: the shortest envelope (§6.2) less the two bytes a record leaves off (§8.2).
+    badIndex("record of 40 bytes", {
+      ...indexPack,
+      chunks: [...locs.slice(0, -1), [lastLoc[0], lastLoc[1], lastLoc[2], 40]],
+    }),
+    badIndex("records out of offset order", { ...indexPack, chunks: [...locs].reverse() }),
+    badIndex("no chunks", { ...indexPack, chunks: [] }),
+    badIndex("pack name of 31 bytes", {
+      ...indexPack,
+      pack: Buffer.from(packName, "hex").subarray(0, 31),
+    }),
+  ];
   const index = seal({
     key: keys.meta,
     type: 0x30,
@@ -1667,6 +1684,9 @@ function pack() {
     malformedNote:
       "Each malformed pack has the same S3 key as pack. Reading its trailer and opening every record it lists must fail with the given class.",
     malformed,
+    malformedIndexesNote:
+      "Index file payloads (§8.3) that readers must reject with the given class when parsing them.",
+    malformedIndexes,
     malformedSnapshotsNote:
       "Snapshot payloads (§10) that readers must reject with the given class when parsing them.",
     malformedSnapshots,
