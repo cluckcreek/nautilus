@@ -227,7 +227,8 @@ export class CountingStore implements ObjectStore {
     this.counts.list++;
     let n = 0;
     for await (const o of this.inner.list(prefix, opts)) {
-      if (++n % 1000 === 0) this.counts.list++;
+      // S3 pages hold 1,000 keys: a further page begins at keys 1,001, 2,001...
+      if (++n > 1 && (n - 1) % 1000 === 0) this.counts.list++;
       yield o;
     }
   }
@@ -473,6 +474,16 @@ export const BUDGET: Budget = {
   putsPerGiB: 40,
   unchangedRequests: 50,
 };
+
+/** Steps within budget but this close to its memory limit are reported as warnings. */
+export const NEAR_BUDGET = 0.9;
+
+/** Memory readings within budget but near it: worth watching, not failing. */
+export function nearBudget(r: BenchResult, b: Budget = BUDGET): string[] {
+  return r.steps
+    .filter((s) => s.peakRss <= b.peakRss && s.peakRss > NEAR_BUDGET * b.peakRss)
+    .map((s) => `${s.step} held ${fmtBytes(s.peakRss)}, near the budget of ${fmtBytes(b.peakRss)}`);
+}
 
 /** What's over budget, as sentences; empty when nothing is. */
 export function checkBudget(r: BenchResult, b: Budget = BUDGET): string[] {

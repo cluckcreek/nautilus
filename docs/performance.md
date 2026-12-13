@@ -24,7 +24,7 @@ Defined in `packages/testkit/src/bench.ts` (`BUDGET`):
 | -------------------- | --------------------------------------------------------------------- |
 | Peak RSS of any step | < 500 MiB                                                             |
 | Unchanged rerun      | < 60 s per 100k files; no pack or index uploads; ≤ 50 requests in all |
-| First backup         | ≤ 40 PUTs per GiB stored (packs average 32 MiB)                       |
+| First backup         | ≤ 40 PUTs per GiB stored (packs average 32 MiB), plus 10              |
 | Restore              | equal to the source                                                   |
 
 The design sets no numeric request-cost goal. At S3 Standard prices the measured first backup
@@ -44,7 +44,9 @@ Corpus: 100,207 files (100,000 small), 10.00 GiB.
 | rerun-edited    | 54.4 s  | 188 MiB/s  | 389.0 MiB | 5   | 1    | 2    | 3    | 1      | 2     |
 | restore         | 281.0 s | 36 MiB/s   | 490.6 MiB | 0   | 3994 | 1    | 0    | 0      |       |
 
-Everything is within budget; the restore matched the source. The unchanged rerun uploads only its
+Everything is within budget; the restore matched the source. The restore's peak is within 2% of
+its limit, so a reading above 90% of a memory budget is printed as "near budget" (not a failure);
+its time includes starting its process and unlocking the vault (well under a second). The unchanged rerun uploads only its
 lock and the snapshot.
 
 ## Findings

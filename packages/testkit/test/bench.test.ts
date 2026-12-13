@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { BUDGET, checkBudget, runBench, toMarkdown, type BenchResult } from "../src/bench.js";
+import {
+  BUDGET,
+  checkBudget,
+  nearBudget,
+  runBench,
+  toMarkdown,
+  type BenchResult,
+} from "../src/bench.js";
 
 describe("benchmark (M1-20)", () => {
   it("runs every step on a small corpus, restores it intact and stays within budget", async () => {
@@ -81,5 +88,31 @@ describe("benchmark (M1-20)", () => {
       "the unchanged rerun uploaded 1 packs and 0 index files (budget 0)",
       "the restore differs from the source",
     ]);
+    expect(nearBudget(r)).toEqual([]);
+
+    // Too many PUTs for what a first backup stored, and too many requests for an unchanged rerun;
+    // a step near its memory budget is only a warning.
+    const quiet = step("x", {}).requests;
+    const r2 = {
+      ...r,
+      restoreMatches: true,
+      steps: [
+        step("backup", {
+          peakRss: 480 * 1024 * 1024,
+          newBytes: 2 * 2 ** 30,
+          requests: { ...quiet, put: 91 },
+        }),
+        step("rerun-unchanged", { requests: { ...quiet, get: 30, list: 21 } }),
+      ],
+    } as BenchResult;
+    expect(checkBudget(r2)).toEqual([
+      "the first backup made 91 PUTs for 2.00 GiB (budget 40/GiB)",
+      "the unchanged rerun made 51 requests (budget 50)",
+    ]);
+    expect(nearBudget(r2)).toEqual(["backup held 480.0 MiB, near the budget of 500.0 MiB"]);
+    // At the limit is within it.
+    r2.steps[0]!.requests.put = 90;
+    r2.steps[1]!.requests.list = 20;
+    expect(checkBudget(r2)).toEqual([]);
   });
 });

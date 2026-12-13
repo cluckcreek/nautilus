@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { checkBudget, runBench, toMarkdown } from "./bench.js";
+import { checkBudget, nearBudget, runBench, toMarkdown } from "./bench.js";
 
 const { values: a } = parseArgs({
   options: {
@@ -71,6 +71,8 @@ try {
   if (a.json) writeFileSync(a.json, JSON.stringify(result, null, 2) + "\n");
   if (a.md) writeFileSync(a.md, md + "\n");
   const over = checkBudget(result);
+  const near = nearBudget(result);
+  if (near.length) console.log(`\nNear budget:\n${near.map((l) => `- ${l}`).join("\n")}`);
   if (over.length) {
     console.log(`\nOver budget:\n${over.map((l) => `- ${l}`).join("\n")}`);
     if (a.check) process.exitCode = 1;

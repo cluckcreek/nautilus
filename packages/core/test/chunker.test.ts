@@ -1,6 +1,6 @@
 /** The keyed FastCDC chunker (spec §8.1) against the vectors, a BigInt reference, and streaming. */
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   blake2b256,
   Chunker,
@@ -167,6 +167,48 @@ describe("chunker edge cases", () => {
         expect(await streamCuts(data, () => piece), `${n} in pieces of ${piece}`).toEqual(
           chunker.cutPoints(data),
         );
+    }
+  });
+
+  it("wipes its buffers when done, small, grown, compacted, or stopped early", async () => {
+    const M = 1024 * 1024;
+    const real = Buffer.allocUnsafe.bind(Buffer);
+    const held: Buffer[] = [];
+    const spy = vi.spyOn(Buffer, "allocUnsafe").mockImplementation((n: number) => {
+      const b = real(n);
+      // The chunker's own buffers: start them clean, so anything left after is plaintext.
+      if (n === M || n === 2 * MAX_CHUNK) held.push(b.fill(0));
+      return b;
+    });
+    try {
+      const data = seeded("77777777", 40 * M + 5);
+      const cases: [number, number, number][] = [
+        [1000, 999, Infinity], // stays small
+        [M, M, Infinity], // exactly fills the small buffer
+        [3 * M, 65_536, Infinity], // grows
+        [40 * M + 5, 999_983, Infinity], // grows and compacts many times
+        [40 * M + 5, 3_000_000, 2], // the consumer stops early
+      ];
+      for (const [n, piece, stopAfter] of cases) {
+        held.length = 0;
+        const src = data.subarray(0, n);
+        async function* pieces() {
+          for (let at = 0; at < src.length; at += piece) yield src.subarray(at, at + piece);
+        }
+        let k = 0;
+        for await (const c of chunker.chunks(pieces())) {
+          expect(c.length).toBeGreaterThan(0);
+          if (++k >= stopAfter) break;
+        }
+        expect(held.length, `${n}/${piece}`).toBeGreaterThan(0);
+        for (const b of held)
+          expect(
+            b.every((x) => x === 0),
+            `${n}/${piece}`,
+          ).toBe(true);
+      }
+    } finally {
+      spy.mockRestore();
     }
   });
 

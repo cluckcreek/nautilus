@@ -103,7 +103,8 @@ export class Chunker {
 
   /**
    * Splits a stream into chunks, front to back. It holds an internal buffer of at most
-   * 2 × MAX_CHUNK plus the chunk being yielded, whatever the stream's length and however its
+   * 2 × MAX_CHUNK (briefly plus 1 MiB as it grows) and the chunk being yielded, whatever the
+   * stream's length and however its
    * pieces are sized; a short stream needs only a little of that, so the buffer starts small and
    * grows when a stream needs more. Each chunk yielded is a new Buffer the caller owns. An empty
    * stream yields nothing (spec §8.1: an empty file has zero chunks).
