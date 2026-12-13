@@ -179,6 +179,7 @@ class Uploader {
   readonly #max: number;
   readonly #inFlight = new Set<Promise<void>>();
   readonly #onDone: (p: SpooledPack, seq: number) => void | Promise<void>;
+  readonly #signal: AbortSignal | undefined;
   #error: unknown;
   /** Packs handed over so far: each pack's number is its place in the order packs closed. */
   #seq = 0;
@@ -188,7 +189,10 @@ class Uploader {
     runId: number,
     max: number,
     onDone: (p: SpooledPack, seq: number) => void | Promise<void>,
+    /** Stops uploads mid-way: a pack is large, and may be paced (M1-21). */
+    signal?: AbortSignal,
   ) {
+    this.#signal = signal;
     this.#store = store;
     this.#state = state;
     this.#runId = runId;
@@ -211,7 +215,7 @@ class Uploader {
     for (const p of packs) {
       this.#throwIfFailed();
       const seq = this.#seq++;
-      const run = uploadPack(this.#store, p)
+      const run = uploadPack(this.#store, p, this.#signal)
         .then(async () => {
           this.#state.packUploaded(Buffer.from(p.name, "hex"), p.chunks);
           await rm(p.path, { force: true }).catch(() => {});
@@ -394,19 +398,26 @@ export async function runBackup(
     // stored (and its folder may be reused by a later run) only once everything below it does.
     const uploaded = new Map<number, IndexPack>();
     let nextToIndex = 0;
-    const up = new Uploader(store, state, runId, o.uploads ?? 2, async (p, seq) => {
-      uploaded.set(seq, { pack: Buffer.from(p.name, "hex"), chunks: p.chunks });
-      runPacks.add(p.name);
-      progress.packs++;
-      for (let q; (q = uploaded.get(nextToIndex)); nextToIndex++) {
-        uploaded.delete(nextToIndex);
-        unindexed.push(q);
-      }
-      if (unindexed.length >= (o.test?.indexEveryPacks ?? INDEX_EVERY_PACKS)) {
-        indexing = indexing.then(writeIndex);
-        await indexing;
-      }
-    });
+    const up = new Uploader(
+      store,
+      state,
+      runId,
+      o.uploads ?? 2,
+      async (p, seq) => {
+        uploaded.set(seq, { pack: Buffer.from(p.name, "hex"), chunks: p.chunks });
+        runPacks.add(p.name);
+        progress.packs++;
+        for (let q; (q = uploaded.get(nextToIndex)); nextToIndex++) {
+          uploaded.delete(nextToIndex);
+          unindexed.push(q);
+        }
+        if (unindexed.length >= (o.test?.indexEveryPacks ?? INDEX_EVERY_PACKS)) {
+          indexing = indexing.then(writeIndex);
+          await indexing;
+        }
+      },
+      o.signal,
+    );
     uploader = up;
     const issues: BackupIssue[] = [];
     let issueCount = 0;

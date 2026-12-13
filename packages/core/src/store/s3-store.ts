@@ -52,9 +52,10 @@ export interface S3StoreOptions {
   /** @internal Inject a client (tests). */
   client?: S3Client;
   /**
-   * Caps the upload rate of every PUT (M1-21). While it has a rate, bodies stream a slice at a
-   * time, and those PUTs aren't retried by the SDK (a stream can't be sent twice): the backup's
-   * RetryingStore retries them whole.
+   * Caps the upload rate (M1-21). While it has a rate, bodies over one slice (packs, large indexes)
+   * stream a slice at a time, and those PUTs aren't retried by the SDK (a stream can't be sent
+   * twice): the backup's RetryingStore, which they all go through, retries them whole. Smaller
+   * bodies aren't paced, and keep the SDK's retries.
    */
   uploadLimit?: UploadLimit;
 }
@@ -73,12 +74,12 @@ function status(e: unknown): number | undefined {
 }
 
 /** `body` as a stream that sends a slice whenever the limit allows. */
-function paced(body: Buffer, limit: UploadLimit): Readable {
+function paced(body: Buffer, limit: UploadLimit, signal?: AbortSignal): Readable {
   return Readable.from(
     (async function* () {
       for (let at = 0; at < body.length; at += UPLOAD_SLICE) {
         const slice = body.subarray(at, at + UPLOAD_SLICE);
-        await limit.take(slice.length);
+        await limit.take(slice.length, signal);
         yield slice;
       }
     })(),
@@ -164,6 +165,8 @@ export class S3Store implements ObjectStore {
     if (opts.endpoint) config.endpoint = opts.endpoint;
     if (opts.forcePathStyle) config.forcePathStyle = true;
     this.#client = opts.client ?? new S3Client(config);
+    // An injected client (tests) also serves capped PUTs, its own retries included: a retry would
+    // resend a stream already read, so tests that inject one mustn't make it retry.
     this.#once =
       opts.client ??
       (opts.uploadLimit ? new S3Client({ ...config, maxAttempts: 1 }) : this.#client);
@@ -280,7 +283,12 @@ export class S3Store implements ObjectStore {
     cond: { IfNoneMatch?: string; IfMatch?: string },
   ) {
     const limit = this.#limit;
-    const capped = limit !== undefined && limit.bytesPerSecond > 0;
+    // Only bodies over a slice are paced: the small ones (vault.json, snapshots, most indexes) cost
+    // next to nothing, and keep the SDK's retries, which callers outside a backup rely on.
+    const capped =
+      limit !== undefined && limit.bytesPerSecond > 0 && body.byteLength > UPLOAD_SLICE;
+    const signal = opts?.signal;
+    signal?.throwIfAborted();
     try {
       const r = await (capped ? this.#once : this.#client).send(
         new PutObjectCommand({
@@ -299,9 +307,12 @@ export class S3Store implements ObjectStore {
             : { Body: body }),
           ...cond,
         }),
+        signal ? { abortSignal: signal } : undefined,
       );
       return { etag: r.ETag ?? "" };
     } catch (e) {
+      // Stopped on purpose: not a failure to retry.
+      if (signal?.aborted) throw signal.reason;
       mapError(e, key);
     }
   }

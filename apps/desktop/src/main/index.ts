@@ -45,7 +45,11 @@ import { DEFAULT_SCHEDULE, Scheduler, walksAll, type RunOutcome } from "./schedu
 import { ConfigFile, type Config } from "./config.js";
 import { CoreError, CoreHost } from "./core-host.js";
 import { SafeStorageSecretStore } from "./secret-store.js";
-import { canTellMetered as osCanTell, isMetered as osMetered } from "./metered.js";
+import {
+  canTellMetered as osCanTell,
+  isMetered as osMetered,
+  meteredDetection as osDetection,
+} from "./metered.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const dev = !app.isPackaged;
@@ -289,9 +293,11 @@ const pauses = () => network.pauseOnMetered && metered === true;
 
 /**
  * Checks the connection: a run under way stops (and waits) when it becomes metered, and runs that
- * waited for that start once it no longer is.
+ * waited for that start once it no longer is. Unless `always`, only while one of those is so: a
+ * check costs a process (PowerShell, on Windows), and a run checks for itself as it starts.
  */
-async function checkMetered(): Promise<void> {
+async function checkMetered(always = false): Promise<void> {
+  if (!always && !scheduler?.status().running && !pausedForMetered) return;
   metered = await isMetered();
   if (pauses()) {
     if (scheduler?.status().running) void core.call("pauseBackup").catch(() => {});
@@ -310,6 +316,7 @@ async function runBackup(full: boolean): Promise<RunOutcome> {
       return "locked";
     }
   }
+  pausedForMetered = false;
   // Set each run: the core process may have started again since.
   await core.call("setUploadLimit", network.uploadKBps * 1000);
   const r = await core.call("backup", { full });
@@ -377,6 +384,7 @@ async function backupStatus(): Promise<BackupStatus> {
     network,
     metered,
     canTellMetered: canTellMetered(),
+    meteredDetection: testEnv.meteredFile ? "os" : osDetection(),
     pausedForMetered,
   };
 }
@@ -526,7 +534,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     await updateConfig((c) => ({ ...c, network: n }));
     network = n;
     await core.call("setUploadLimit", n.uploadKBps * 1000);
-    await checkMetered();
+    await checkMetered(true);
     return backupStatus();
   },
 

@@ -8,6 +8,7 @@
  * - Linux: can't tell (null). The bandwidth cap is the only control there.
  */
 import { execFile } from "node:child_process";
+import type { MeteredDetection } from "../shared/api.js";
 
 export type Run = (file: string, args: readonly string[]) => Promise<string>;
 
@@ -70,3 +71,11 @@ export async function isMetered(
 /** Whether this OS can say: the UI tells Linux users the cap is their only control. */
 export const canTellMetered = (platform: NodeJS.Platform = process.platform) =>
   platform === "win32" || platform === "darwin";
+
+/**
+ * How much of the truth isMetered sees: the OS's own answer (Windows), only an iPhone's Personal
+ * Hotspot (macOS, which doesn't say), or nothing.
+ */
+export function meteredDetection(platform: NodeJS.Platform = process.platform): MeteredDetection {
+  return platform === "win32" ? "os" : platform === "darwin" ? "iphone-hotspot" : "none";
+}

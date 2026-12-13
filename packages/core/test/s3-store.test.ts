@@ -36,7 +36,7 @@ if (bucket) {
       uploadLimit: new UploadLimit(bytesPerSecond),
     });
 
-  // Every PUT streams, paced, with its checksum given (M1-21).
+  // PUTs over a slice stream, paced, with their checksum given (M1-21).
   storeContract(`S3Store with an upload cap (${endpoint ?? "AWS"})`, () => capped(1e9));
 
   describe("S3Store upload cap", () => {
@@ -49,6 +49,36 @@ if (bucket) {
       // 600 kB at 200 kB/s, less the one slice it may send at once.
       expect(Date.now() - started).toBeGreaterThan(2500);
       expect((await store.get(key)).body.equals(body)).toBe(true);
+      await store.delete(key);
+    }, 30_000);
+
+    it("stops a paced upload at once when told to, and the stop isn't a failure to retry", async () => {
+      const store = capped(100_000);
+      const key = `test/upload-cap/${Date.now()}-${Math.random()}`;
+      const stop = new AbortController();
+      const reason = new Error("metered");
+      setTimeout(() => stop.abort(reason), 500);
+      const started = Date.now();
+      // 2 MB would take 20 s at this rate.
+      await expect(
+        store.putIfAbsent(key, Buffer.alloc(2_000_000, 3), { signal: stop.signal }),
+      ).rejects.toBe(reason);
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(await store.head(key)).toBeNull();
+      // Already stopped: nothing is sent.
+      await expect(store.putIfAbsent(key, Buffer.alloc(10), { signal: stop.signal })).rejects.toBe(
+        reason,
+      );
+      expect(await store.head(key)).toBeNull();
+    }, 30_000);
+
+    it("doesn't pace a small body", async () => {
+      const store = capped(1000);
+      const key = `test/upload-cap/${Date.now()}-${Math.random()}`;
+      const started = Date.now();
+      // A slice's worth: 65 s at this rate, if it were paced.
+      await store.putIfAbsent(key, Buffer.alloc(64 * 1024, 1));
+      expect(Date.now() - started).toBeLessThan(5000);
       await store.delete(key);
     }, 30_000);
   });

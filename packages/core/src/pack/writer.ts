@@ -341,8 +341,12 @@ export async function readSpooledPack(
  * bytes already there counts as done. The spool file is left for the caller to delete once the
  * upload is recorded.
  */
-export async function uploadPack(store: ObjectStore, pack: SpooledPack): Promise<void> {
+export async function uploadPack(
+  store: ObjectStore,
+  pack: SpooledPack,
+  signal?: AbortSignal,
+): Promise<void> {
   const body = await readFile(pack.path);
   if (body.length !== pack.size) throw new FormatError(`spool file ${pack.path} changed size`);
-  await putImmutable(store, pack.key, body);
+  await putImmutable(store, pack.key, body, signal ? { signal } : undefined);
 }

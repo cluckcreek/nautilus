@@ -258,6 +258,12 @@ export function Backups({ onFinished }: { onFinished: () => void }) {
           instead.
         </p>
       )}
+      {st.meteredDetection === "iphone-hotspot" && (
+        <p className="muted">
+          On macOS only an iPhone&apos;s Personal Hotspot is recognised as metered: for other
+          metered connections, limit the upload speed.
+        </p>
+      )}
     </section>
   );
 }

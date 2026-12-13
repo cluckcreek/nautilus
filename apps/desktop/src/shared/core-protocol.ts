@@ -57,7 +57,10 @@ export interface CoreCalls {
   cancelBackup: [];
   /** Stops the run in progress because the connection is metered; it ends "paused". */
   pauseBackup: [];
-  /** Caps uploads, in bytes a second; 0: no cap. Takes effect at once, mid-upload too. */
+  /**
+   * Caps uploads, in bytes a second; 0: no cap. An upload already paced keeps to the new rate from
+   * its next slice; one that began with no cap goes on unpaced.
+   */
   setUploadLimit: [bytesPerSecond: number];
   /** The run in progress, or null. */
   backupProgress: [];

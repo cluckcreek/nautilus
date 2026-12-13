@@ -37,7 +37,7 @@ export class UploadLimit {
     if (!Number.isFinite(rate) || rate < 0) throw new RangeError("a rate is 0 or more bytes/s");
     this.#refill();
     this.#rate = rate;
-    // A new rate starts with an empty bucket: no burst at the old rate's allowance.
+    // No burst at the old rate's allowance: what's saved is cut to the new rate's burst.
     this.#tokens = Math.min(this.#tokens, this.#burst);
   }
 

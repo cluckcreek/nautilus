@@ -414,6 +414,40 @@ describe("resumable runs (M1-10)", () => {
     ).rejects.toThrow("user cancelled");
   });
 
+  it("stops a pack upload under way when cancelled, and leaves the pack for the next run", async () => {
+    const t = await setup();
+    const ac = new AbortController();
+    const reason = new Error("metered");
+    let started = 0;
+    // Pack uploads that would take forever (a slow, capped link) unless their signal stops them.
+    const slow: ObjectStore = {
+      get: (k, o) => t.store.get(k, o),
+      getRange: (k, r) => t.store.getRange(k, r),
+      head: (k) => t.store.head(k),
+      putIfMatch: (k, b, e, o) => t.store.putIfMatch(k, b, e, o),
+      list: (p, o) => t.store.list(p, o),
+      delete: (k) => t.store.delete(k),
+      putIfAbsent: (k, b, o) => {
+        if (!k.startsWith("packs/")) return t.store.putIfAbsent(k, b, o);
+        started++;
+        queueMicrotask(() => ac.abort(reason));
+        return new Promise((_, reject) => {
+          const s = o?.signal;
+          if (!s) return; // not stoppable: the test times out
+          if (s.aborted) reject(s.reason as Error);
+          s.addEventListener("abort", () => reject(s.reason as Error), { once: true });
+        });
+      },
+    };
+    await expect(t.run({ store: slow, signal: ac.signal })).rejects.toBe(reason);
+    expect(started).toBeGreaterThan(0);
+    expect(t.db.spooledPacks().length).toBeGreaterThan(0);
+
+    const r = await t.run();
+    expect(t.db.spooledPacks()).toEqual([]);
+    expect(await t.restored(r.snapshot)).toEqual(t.source());
+  }, 20_000);
+
   it("checks the lock after a wake from sleep, before the next write", async () => {
     const t = await setup();
     const wake = new EventTarget();

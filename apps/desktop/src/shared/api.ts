@@ -38,6 +38,9 @@ export const NetworkSchema = z.object({
 });
 export type Network = z.infer<typeof NetworkSchema>;
 
+/** What a metered connection is recognised by: the OS, only an iPhone hotspot (macOS), nothing. */
+export type MeteredDetection = "os" | "iphone-hotspot" | "none";
+
 const passphrase = z.string().min(1).max(1024);
 /** A folder's ID in the state database. */
 const rootId = z.number().int().positive();
@@ -262,6 +265,8 @@ export interface BackupStatus {
   metered: boolean | null;
   /** Whether this OS says which connections are metered at all. */
   canTellMetered: boolean;
+  /** What a metered connection is recognised by. */
+  meteredDetection: MeteredDetection;
   /** Backups are waiting for a connection that isn't metered. */
   pausedForMetered: boolean;
 }
