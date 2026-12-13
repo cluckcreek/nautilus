@@ -367,6 +367,8 @@ describe("ChangeWatcher with @parcel/watcher", () => {
       debounceMs: 300,
     });
     try {
+      // FSEvents (macOS) can deliver the root's own creation late, which drops the watch.
+      await new Promise((r) => setTimeout(r, 1000));
       await cw.watch([{ id: 1, path: Buffer.from(root) }]);
       await cw.take();
       mkdirSync(join(root, "ignored"));
@@ -398,7 +400,7 @@ describe("ChangeWatcher with @parcel/watcher", () => {
         ignore: [],
         debounceMs: 100,
       });
-      const settle = () => new Promise((r) => setTimeout(r, 400));
+      const settle = () => new Promise((r) => setTimeout(r, 1000));
       try {
         const roots = [{ id: 1, path: Buffer.from(root) }];
         await cw.watch(roots);
@@ -425,13 +427,14 @@ describe("ChangeWatcher with @parcel/watcher", () => {
       dir = realpathSync(mkdtempSync(join(tmpdir(), "nt-watch-")));
       const root = join(dir, "root");
       mkdirSync(root);
+      await new Promise((r) => setTimeout(r, 1000)); // see above
       const cw = new ChangeWatcher({
         subscribe: parcelSubscribe,
         onBatch: () => {},
         ignore: [],
         debounceMs: 100,
       });
-      const settle = () => new Promise((r) => setTimeout(r, 400));
+      const settle = () => new Promise((r) => setTimeout(r, 1000));
       try {
         const roots = [{ id: 1, path: Buffer.from(root) }];
         await cw.watch(roots);
@@ -442,6 +445,7 @@ describe("ChangeWatcher with @parcel/watcher", () => {
         // Either an event for the root itself or its new identity says the watch is stale.
         expect((await cw.take()).changed.size).toBe(0);
         expect(cw.watching(1)).toBe(false);
+        await new Promise((r) => setTimeout(r, 1000)); // see above
         await cw.watch(roots);
         expect(cw.watching(1)).toBe(true);
         await cw.take();
