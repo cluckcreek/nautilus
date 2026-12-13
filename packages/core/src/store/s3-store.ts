@@ -57,6 +57,9 @@ interface AwsError {
   $metadata?: { httpStatusCode?: number; attempts?: number };
 }
 
+/** The same bytes as a Buffer, not a copy (Buffer.from(Uint8Array) copies: up to 16 MiB a read). */
+const asBuffer = (a: Uint8Array): Buffer => Buffer.from(a.buffer, a.byteOffset, a.byteLength);
+
 function status(e: unknown): number | undefined {
   return (e as AwsError)?.$metadata?.httpStatusCode;
 }
@@ -150,7 +153,7 @@ export class S3Store implements ObjectStore {
         (r.Body as Readable).destroy();
         throw new FormatError(`${key} is larger than ${max} bytes`);
       }
-      return { body: Buffer.from(await r.Body.transformToByteArray()), etag: r.ETag };
+      return { body: asBuffer(await r.Body.transformToByteArray()), etag: r.ETag };
     } catch (e) {
       if (e instanceof NautilusError) throw e;
       mapError(e, key);
@@ -192,7 +195,7 @@ export class S3Store implements ObjectStore {
           `S3 returned bytes ${first}-${last} of ${key}, not ${start}-${end - 1}`,
         );
       }
-      const body = Buffer.from(await r.Body.transformToByteArray());
+      const body = asBuffer(await r.Body.transformToByteArray());
       if (body.length !== end - start)
         throw new NautilusError(`S3 returned ${body.length} bytes of ${key}, not ${end - start}`);
       return { body, size, etag: r.ETag };

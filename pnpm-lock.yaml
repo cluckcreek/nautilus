@@ -164,6 +164,9 @@ importers:
 
   packages/testkit:
     dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3
+        version: 3.1178.0
       '@nautilus/core':
         specifier: workspace:*
         version: link:../core

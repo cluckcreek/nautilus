@@ -47,7 +47,7 @@ const posix = process.platform !== "win32";
  * Writes `size` seeded pseudo-random bytes (an AES-CTR keystream keyed from `r`), a MiB at a time,
  * so even the nightly 5 GiB file is quick to make and never sits in memory.
  */
-function writeRandom(path: string, size: number, r: () => number): void {
+export function writeRandom(path: string, size: number, r: () => number): void {
   const key = Buffer.alloc(16);
   for (let i = 0; i < 16; i++) key[i] = pick(r, 256);
   const stream = createCipheriv("aes-128-ctr", key, Buffer.alloc(16));

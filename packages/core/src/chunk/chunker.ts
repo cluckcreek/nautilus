@@ -18,6 +18,9 @@ export const MAX_CHUNK = 8 * 1024 * 1024;
 const LIMIT_BEFORE_NORMAL = 2 ** 10;
 const LIMIT_AFTER_NORMAL = 2 ** 14;
 
+/** The buffer a stream starts with: enough for most files whole. */
+const FIRST_BUFFER = 1024 * 1024;
+
 export class Chunker {
   // The 64-bit gear entries as 32-bit halves: plain number arithmetic is far faster than BigInt.
   readonly #hi = new Uint32Array(256);
@@ -99,13 +102,18 @@ export class Chunker {
   }
 
   /**
-   * Splits a stream into chunks, front to back. It holds an internal buffer of 2 × MAX_CHUNK plus
-   * the chunk being yielded, whatever the stream's length and however its pieces are sized. Each chunk yielded is a new Buffer the caller
-   * owns. An empty stream yields nothing (spec §8.1: an empty file has zero chunks).
+   * Splits a stream into chunks, front to back. It holds an internal buffer of at most
+   * 2 × MAX_CHUNK (briefly plus 1 MiB as it grows) and the chunk being yielded, whatever the
+   * stream's length and however its
+   * pieces are sized; a short stream needs only a little of that, so the buffer starts small and
+   * grows when a stream needs more. Each chunk yielded is a new Buffer the caller owns. An empty
+   * stream yields nothing (spec §8.1: an empty file has zero chunks).
    */
   async *chunks(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): AsyncGenerator<Buffer> {
     if (this.#disposed) throw new Error("the chunker was disposed");
-    const buf = Buffer.allocUnsafe(2 * MAX_CHUNK);
+    let buf = Buffer.allocUnsafe(FIRST_BUFFER);
+    /** The end of the bytes ever written into buf: what's wiped at the end. */
+    let used = 0;
     let off = 0; // where the unchunked bytes start in buf
     let len = 0; // how many there are
     let pending: Uint8Array | null = null; // the part of the last piece that didn't fit
@@ -118,7 +126,7 @@ export class Chunker {
       for (;;) {
         // cut() needs MAX_CHUNK contiguous bytes: move what's left to the front when the space
         // behind it runs short. That happens about once per MAX_CHUNK, so each byte moves once.
-        if (off + MAX_CHUNK > buf.length) {
+        if (off + MAX_CHUNK > buf.length && off > 0) {
           buf.copyWithin(0, off, off + len);
           off = 0;
         }
@@ -138,10 +146,20 @@ export class Chunker {
             }
             pending = r.value;
           }
+          if (off + len === buf.length && buf.length < 2 * MAX_CHUNK) {
+            // A longer stream: move to the full-size buffer, wiping the small one.
+            const big = Buffer.allocUnsafe(2 * MAX_CHUNK);
+            buf.copy(big, 0, off, off + len);
+            buf.fill(0, 0, used);
+            buf = big;
+            used = len;
+            off = 0;
+          }
           const room = buf.length - off - len;
           const take = Math.min(pending.length, room);
           buf.set(take === pending.length ? pending : pending.subarray(0, take), off + len);
           len += take;
+          used = Math.max(used, off + len);
           pending = take === pending.length ? null : pending.subarray(take);
         }
         if (len === 0) return;
@@ -152,7 +170,7 @@ export class Chunker {
         len -= n;
       }
     } finally {
-      buf.fill(0);
+      buf.fill(0, 0, used);
       if (!done) await (it as AsyncIterator<Uint8Array>).return?.();
     }
   }

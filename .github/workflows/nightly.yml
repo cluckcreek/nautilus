@@ -94,6 +94,41 @@ jobs:
           echo "Seed $seed; replay with NAUTILUS_GATE=1 NAUTILUS_GATE_SCALE=nightly NAUTILUS_GATE_SEED=$seed pnpm gate" | tee -a "$GITHUB_STEP_SUMMARY"
           NAUTILUS_GATE_SEED=$seed pnpm vitest run --project restore-cli test/restore-gate.test.ts --testTimeout 14400000
 
+  bench:
+    name: Performance budget (10 GiB, 100k files)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NAUTILUS_TEST_S3_ENDPOINT: http://localhost:18333
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    steps:
+      # The corpus, the emulator's copy and the restore need over 30 GiB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          df -h /
+          # Corpus, packs on the emulator and the restore: about 31 GiB. Fail now, not at ENOSPC.
+          test "$(df --output=avail -B1G / | tail -1)" -ge 32
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: S3 emulator
+        run: sh tools/ci/s3-emulator.sh
+      - name: Benchmark
+        run: pnpm bench --gib 10 --small-files 100000 --json "$GITHUB_WORKSPACE/bench.json" --md "$GITHUB_WORKSPACE/bench.md" --check
+      - name: Summary
+        if: always()
+        run: test -f bench.md && cat bench.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: |
+            bench.json
+            bench.md
+          if-no-files-found: ignore
+
   properties:
     name: Property tests (10,000 runs each)
     runs-on: ubuntu-24.04

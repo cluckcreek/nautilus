@@ -1,6 +1,6 @@
 /** The keyed FastCDC chunker (spec §8.1) against the vectors, a BigInt reference, and streaming. */
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   blake2b256,
   Chunker,
@@ -158,6 +158,57 @@ describe("chunker edge cases", () => {
     expect(yielded).toBe(40 * 1024 * 1024);
     expect(worst).toBeLessThanOrEqual(2 * MAX_CHUNK);
   });
+
+  it("streams of about 1 MiB (where its buffer starts) cut as when whole", async () => {
+    const M = 1024 * 1024;
+    for (const n of [M - 1, M, M + 1, 3 * M + 17, 20 * M]) {
+      const data = seeded(n.toString(16).padStart(8, "0"), n);
+      for (const piece of [M, 65_536, 999_983, n])
+        expect(await streamCuts(data, () => piece), `${n} in pieces of ${piece}`).toEqual(
+          chunker.cutPoints(data),
+        );
+    }
+  }, 60_000);
+
+  it("wipes its buffers when done, small, grown, compacted, or stopped early", async () => {
+    const M = 1024 * 1024;
+    const real = Buffer.allocUnsafe.bind(Buffer);
+    const held: Buffer[] = [];
+    const spy = vi.spyOn(Buffer, "allocUnsafe").mockImplementation((n: number) => {
+      const b = real(n);
+      // The chunker's own buffers: start them clean, so anything left after is plaintext.
+      if (n === M || n === 2 * MAX_CHUNK) held.push(b.fill(0));
+      return b;
+    });
+    try {
+      // Enough to grow and compact; repeats of 1 MiB are as good as any bytes for this.
+      const one = seeded("77777777", M);
+      const data = Buffer.concat(Array.from({ length: 21 }, (_, i) => one.map((x) => x ^ i)));
+      const cases: [number, number, number][] = [
+        [1000, 999, Infinity], // stays small
+        [M, M, Infinity], // exactly fills the small buffer
+        [3 * M, 65_536, Infinity], // grows
+        [20 * M + 5, 999_983, Infinity], // grows and compacts
+        [20 * M + 5, 3_000_000, 2], // the consumer stops early
+      ];
+      for (const [n, piece, stopAfter] of cases) {
+        held.length = 0;
+        const src = data.subarray(0, n);
+        async function* pieces() {
+          for (let at = 0; at < src.length; at += piece) yield src.subarray(at, at + piece);
+        }
+        let k = 0;
+        for await (const c of chunker.chunks(pieces())) {
+          expect(c.length).toBeGreaterThan(0);
+          if (++k >= stopAfter) break;
+        }
+        expect(held.length, `${n}/${piece}`).toBeGreaterThan(0);
+        for (const b of held) expect(b.equals(Buffer.alloc(b.length)), `${n}/${piece}`).toBe(true);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
 
   it("stops reading its source when the consumer stops", async () => {
     let closed = false;
