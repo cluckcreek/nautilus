@@ -29,3 +29,12 @@ export {
   type Scenario,
 } from "./scenarios.js";
 export { rng } from "./rng.js";
+export {
+  describeTree,
+  compareTrees,
+  makeCorpus,
+  mutateCorpus,
+  type CorpusOptions,
+  type CorpusScale,
+  type Described,
+} from "./corpus.js";

@@ -42,6 +42,34 @@ jobs:
       - name: Chunker throughput (informational; target 150 MiB/s)
         run: pnpm -s --filter @nautilus/core bench:chunker | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # The restore-and-compare gate (M1-18): back up a seeded corpus over several runs, restore every
+  # snapshot with core and with the independent CLI, and compare with the source. Required for
+  # merge. Against SeaweedFS on Linux, in memory on macOS and Windows.
+  gate:
+    name: Restore-and-compare gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    env:
+      NAUTILUS_GATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: S3 emulator
+        if: runner.os == 'Linux'
+        run: sh tools/ci/s3-emulator.sh
+      - name: Gate (S3 emulator)
+        if: runner.os == 'Linux'
+        run: pnpm gate
+      - name: Gate (memory)
+        if: runner.os != 'Linux'
+        run: pnpm gate
+        env:
+          NAUTILUS_TEST_S3_BUCKET: ""
+
   fuzz:
     name: Fuzz (60 s per target)
     runs-on: ubuntu-24.04

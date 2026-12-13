@@ -2,7 +2,7 @@
  * The nautilus-restore CLI end to end: a vault written by core, read through S3Source over a fake
  * S3 client that serves GET and LIST and refuses everything else, restored to a temp folder.
  */
-import { GetObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import { S3Client } from "@aws-sdk/client-s3";
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -23,46 +23,9 @@ import { describe, expect, it } from "vitest";
 import { main, type Io } from "../src/cli/main.js";
 import { collisionKey, safeName } from "../src/cli/names.js";
 import { S3Source } from "../src/reader/index.js";
-import { makeVault, PASS, type Node } from "./fixture.js";
+import { fakeS3, makeVault, PASS, type Node } from "./fixture.js";
 
 const posix = process.platform !== "win32";
-
-/** A fake S3 client over a map of objects: GET (with ranges) and LIST only. */
-function fakeS3(objects: Map<string, Uint8Array>) {
-  const sent: string[] = [];
-  const client = {
-    send: async (cmd: unknown) => {
-      sent.push((cmd as object).constructor.name);
-      if (cmd instanceof GetObjectCommand) {
-        const body = objects.get(cmd.input.Key!);
-        if (!body) throw Object.assign(new Error("NoSuchKey"), { name: "NoSuchKey" });
-        let start = 0;
-        let end = body.length;
-        const range = cmd.input.Range;
-        const m = range && /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (m) {
-          if (m[1] === "") start = Math.max(0, body.length - Number(m[2]));
-          else {
-            start = Number(m[1]);
-            end = Math.min(body.length, Number(m[2]) + 1);
-          }
-        }
-        const bytes = body.subarray(start, end);
-        return {
-          Body: { transformToByteArray: async () => bytes, destroy: () => {} },
-          ContentLength: bytes.length,
-          ...(m && { ContentRange: `bytes ${start}-${end - 1}/${body.length}` }),
-        };
-      }
-      if (cmd instanceof ListObjectsV2Command) {
-        const keys = [...objects.keys()].filter((k) => k.startsWith(cmd.input.Prefix ?? "")).sort();
-        return { Contents: keys.map((Key) => ({ Key })), IsTruncated: false };
-      }
-      throw new Error(`refused: ${(cmd as object).constructor.name} is a write`);
-    },
-  };
-  return { client: client as unknown as S3Client, sent };
-}
 
 async function run(
   objects: Map<string, Uint8Array>,
