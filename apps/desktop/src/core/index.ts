@@ -8,8 +8,8 @@ import {
   AuthError,
   calibrateArgon2,
   createVault,
-  FormatError,
   openVault,
+  VaultKeyError,
   randomBytes,
   compileExclude,
   DEFAULT_EXCLUDES,
@@ -511,10 +511,10 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
   async unlockWithVaultKey(saved, device, known) {
     const b = Buffer.from(saved.buffer, saved.byteOffset, saved.byteLength);
     try {
-      if (b.length !== 48) throw new FormatError("the saved vault key is damaged");
+      if (b.length !== 48) throw new VaultKeyError("the saved vault key is damaged");
       const id = b.subarray(0, 16);
       const v = await unlockWith(known, (l) => {
-        if (!l.vaultId.equals(id)) throw new AuthError("the saved key is for another vault");
+        if (!l.vaultId.equals(id)) throw new VaultKeyError("the saved key is for another vault");
         return l.unlockWithVaultKey(b.subarray(16));
       });
       await unlocked(v, device);
@@ -640,4 +640,6 @@ port.on("message", async ({ data }: { data: CoreRequest }) => {
     reply.bucket = bucket;
   }
   port.postMessage(reply);
+  // postMessage copied it: the vault key leaves no copy here.
+  if (data.method === "exportVaultKey" && reply.ok) (reply.value as Buffer).fill(0);
 });

@@ -241,38 +241,81 @@ async function unlock(run: (known: Known) => Promise<void>): Promise<AppState> {
 
 // ---- backing up without asking (M1-19) ----
 
-/** The unattended unlock under way, if any. */
+/** The unattended unlock under way, if any. It never rejects. */
 let unattended: Promise<void> = Promise.resolve();
+/** The user locked the vault: it stays locked until they unlock it, or Nautilus starts again. */
+let userLocked = false;
+/** Counts the user's locks, to notice one during an unattended unlock. */
+let userLocks = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryMs = 0;
+const RETRY_FIRST_MS = 30_000;
+const RETRY_MAX_MS = 15 * 60_000;
 
 /**
  * With "Back up without asking" on, opens the vault with the key this computer keeps: when
- * Nautilus starts, and when the computer wakes or the screen unlocks (which locked it). Never
- * after the user locks it themselves, until one of those happens.
+ * Nautilus starts, and when the computer wakes or the screen unlocks (either may have locked it).
+ * Never while the user has locked it themselves.
  */
 function unlockUnattended(): void {
-  unattended = unattended.then(async () => {
-    if (keychainProblem || !(await secrets.has(SecretNames.UnattendedVaultKey))) return;
-    const saved = await secrets.get(SecretNames.UnattendedVaultKey);
-    if (!saved) return;
-    try {
-      if ((await stateNow()).stage !== "unlock") return;
-      const d = await device();
-      await unlock((known) => core.call("unlockWithVaultKey", saved, d, known));
-    } catch (e) {
-      // A key that doesn't open this vault (it was replaced) is no use: forget it. Anything else,
-      // such as the network or a rollback warning, leaves the vault for the user to unlock.
-      const name = (e as Error).name;
-      if (name === "AuthError" || name === "FormatError")
-        await secrets.delete(SecretNames.UnattendedVaultKey).catch(() => {});
-      console.warn(`opening the vault without asking failed: ${(e as Error).message}`);
-    } finally {
-      saved.fill(0);
-    }
-  });
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+  unattended = unattended
+    .then(tryUnattended)
+    .catch((e: unknown) =>
+      console.warn(`opening the vault without asking: ${(e as Error).message}`),
+    );
 }
 
-/** Erases the kept vault key: the vault it opens is no longer this computer's. */
-const forgetVaultKey = () => secrets.delete(SecretNames.UnattendedVaultKey);
+async function tryUnattended(): Promise<void> {
+  if (keychainProblem || userLocked) return;
+  if (!(await secrets.has(SecretNames.UnattendedVaultKey))) return;
+  if ((await stateNow()).stage !== "unlock") return;
+  let saved: Uint8Array | null;
+  try {
+    saved = await secrets.get(SecretNames.UnattendedVaultKey);
+  } catch (e) {
+    // The keychain can't decrypt it (its key was reset, or the profile was copied elsewhere): it
+    // will never open anything.
+    await forgetVaultKey();
+    console.warn(`the kept vault key can't be read, so it was erased: ${(e as Error).message}`);
+    return;
+  }
+  if (!saved) return;
+  const locks = userLocks;
+  try {
+    const d = await device();
+    await unlock((known) => core.call("unlockWithVaultKey", saved, d, known));
+    retryMs = 0;
+    // The user locked it while this ran: their lock wins.
+    if (userLocks !== locks) await core.call("lock");
+  } catch (e) {
+    const err = e as Error;
+    // Only a key that doesn't open this vault (another vault was made in the bucket) is erased.
+    if (err.name === "VaultKeyError") {
+      await forgetVaultKey();
+      console.warn(`the kept vault key doesn't open this vault, so it was erased: ${err.message}`);
+      return;
+    }
+    console.warn(`opening the vault without asking failed: ${err.message}`);
+    // Most likely the network isn't up yet (after a wake, at login): try again, less and less
+    // often. A rollback warning waits for the user instead.
+    if (err.name !== "RollbackError") {
+      retryMs = Math.min(RETRY_MAX_MS, retryMs ? retryMs * 2 : RETRY_FIRST_MS);
+      retryTimer = setTimeout(unlockUnattended, retryMs);
+    }
+  } finally {
+    saved.fill(0);
+  }
+}
+
+/** Erases the kept vault key, and stops trying to use it. */
+async function forgetVaultKey(): Promise<void> {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+  retryMs = 0;
+  await secrets.delete(SecretNames.UnattendedVaultKey);
+}
 
 // ---- backups (M1-14) ----
 
@@ -361,7 +404,10 @@ async function backupStatus(): Promise<BackupStatus> {
 
 /** The app's state, once an unattended unlock under way has finished. */
 async function state(): Promise<AppState> {
-  await unattended;
+  // Not for long: offline, an unlock can take minutes to fail, and the user may want to disconnect.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([unattended, new Promise((r) => (timer = setTimeout(r, 5000)))]);
+  clearTimeout(timer);
   return stateNow();
 }
 
@@ -474,12 +520,16 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
 
   async unlockWithPassphrase(passphrase) {
     const d = await device();
-    return unlock((known) => core.call("unlockWithPassphrase", passphrase, d, known));
+    const s = await unlock((known) => core.call("unlockWithPassphrase", passphrase, d, known));
+    userLocked = false;
+    return s;
   },
 
   async unlockWithRecoveryWords(words) {
     const d = await device();
-    return unlock((known) => core.call("unlockWithRecoveryWords", words, d, known));
+    const s = await unlock((known) => core.call("unlockWithRecoveryWords", words, d, known));
+    userLocked = false;
+    return s;
   },
 
   async acceptVaultChange() {
@@ -500,6 +550,9 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   },
 
   async lock() {
+    // It stays locked, even with "Back up without asking" on, until the user unlocks it.
+    userLocked = true;
+    userLocks++;
     await core.call("lock");
     return state();
   },
@@ -530,6 +583,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     } finally {
       key.fill(0);
     }
+    userLocked = false; // it's open: the user's last lock is over
     return state();
   },
 

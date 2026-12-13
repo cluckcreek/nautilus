@@ -628,8 +628,9 @@ function Unattended({ on, onState }: { on: boolean; onState: SetState }) {
         <>
           <p>
             <b>Backing up without asking.</b> This computer keeps the vault key, so Nautilus opens
-            the vault by itself when it starts and when the computer wakes, and backups run without
-            your passphrase. {UNATTENDED_WARNING}
+            the vault by itself when it starts, when the computer wakes and when the screen unlocks,
+            and backups run without your passphrase. If you lock it, it stays locked until you
+            unlock it. {UNATTENDED_WARNING}
           </p>
           <button disabled={busy} onClick={() => set(false)}>
             Stop backing up without asking

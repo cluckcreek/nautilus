@@ -472,8 +472,21 @@ describe.runIf(enabled)("desktop app", () => {
     await close(app);
     ({ app, page } = await launch(userData));
     await unlocked(page);
-    // Locking it stays locked (until the app starts again, or the computer wakes).
+    // The screen locking locks the vault, and unlocking it opens the vault again...
+    const power = (ev: "lock-screen" | "unlock-screen") =>
+      app.evaluate(({ powerMonitor }, ev) => void powerMonitor.emit(ev), ev);
+    await power("lock-screen");
+    await page.reload(); // the page asks for the state only when it loads
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await power("unlock-screen");
+    await page.reload();
+    await unlocked(page);
+    // ...but when the user locks it, it stays locked until they unlock it.
     await page.getByRole("button", { name: "Lock" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await power("unlock-screen");
+    await new Promise((r) => setTimeout(r, 1000));
+    await page.reload();
     await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
     await unlock(page, "passphrase", PASS);
     await unlocked(page);
@@ -487,6 +500,20 @@ describe.runIf(enabled)("desktop app", () => {
     await close(app);
     ({ app, page } = await launch(userData));
     await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+
+    // A kept key the keychain can't decrypt is erased, and the app carries on.
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+    await page.getByRole("button", { name: "Back up without asking…" }).click();
+    await page.getByRole("button", { name: "Keep the key on this computer" }).click();
+    await expect.poll(() => existsSync(kept)).toBe(true);
+    await close(app);
+    writeFileSync(kept, randomBytes(80));
+    ({ app, page } = await launch(userData));
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await expect.poll(() => existsSync(kept)).toBe(false);
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {

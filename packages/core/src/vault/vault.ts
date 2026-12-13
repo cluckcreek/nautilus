@@ -10,6 +10,7 @@ import {
   SlotReplacedError,
   UnsupportedError,
   VaultExistsError,
+  VaultKeyError,
   type DocumentId,
 } from "../errors.js";
 import { blake2b256 } from "../crypto/hash.js";
@@ -138,13 +139,18 @@ function withSealedBody(keys: Subkeys, doc: VaultDocument, body: VaultBody): Vau
   }
 }
 
-function openBody(keys: Subkeys, doc: VaultDocument): VaultBody {
-  const payload = openEnvelope(doc.body, {
-    expectedType: EnvelopeType.VaultBody,
-    key: keys.body,
-    vaultId: doc.vaultId,
-    name: BODY_NAME,
-  });
+function openBody(keys: Subkeys, doc: VaultDocument, wrongKey?: () => Error): VaultBody {
+  let payload: Buffer;
+  try {
+    payload = openEnvelope(doc.body, {
+      expectedType: EnvelopeType.VaultBody,
+      key: keys.body,
+      vaultId: doc.vaultId,
+      name: BODY_NAME,
+    });
+  } catch (e) {
+    throw wrongKey && e instanceof AuthError ? wrongKey() : e;
+  }
   try {
     const body = parseVaultBody(payload);
     checkBodyMatches(doc, body);
@@ -483,15 +489,17 @@ export class LockedVault {
 
   /**
    * Opens the vault with its key itself, as kept on this device for "Back up without asking"
-   * (`UnlockedVault.exportVaultKey`). Throws AuthError if it isn't this vault's key (the body
-   * doesn't open), and RollbackError as the other unlocks do. The caller keeps `key` and wipes it.
+   * (`UnlockedVault.exportVaultKey`). Throws VaultKeyError (an AuthError) if it isn't this vault's
+   * key, and the errors the other unlocks throw for vault.json itself (RollbackError and others). The caller keeps `key` and wipes it.
    */
   async unlockWithVaultKey(key: Uint8Array): Promise<UnlockedVault> {
-    if (key.length !== 32) throw new FormatError("a vault key is 32 bytes");
+    if (key.length !== 32) throw new VaultKeyError("a vault key is 32 bytes");
     const vk = SecretKey.from(key);
     const keys = deriveSubkeys(vk);
     try {
-      const body = openBody(keys, this.document);
+      // A body that doesn't open says the key is wrong (or the body was damaged, which the
+      // passphrase couldn't open either).
+      const body = openBody(keys, this.document, () => new VaultKeyError("not this vault's key"));
       if (this.anchor) checkNotRolledBack(this.anchor, this.document, body);
       return new UnlockedVault(this.store, this.document, this.etag, vk, keys, body);
     } catch (e) {
