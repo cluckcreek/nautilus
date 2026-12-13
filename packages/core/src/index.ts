@@ -39,7 +39,12 @@ export {
   type CalibrateOptions,
 } from "./crypto/kdf.js";
 export { recoveryKeyToWords, wordsToRecoveryKey } from "./crypto/recovery.js";
-export { generateDeviceKeyPair, devicePublicKey, type DeviceKeyPair } from "./crypto/device.js";
+export {
+  generateDeviceKeyPair,
+  devicePublicKey,
+  newDeviceId,
+  type DeviceKeyPair,
+} from "./crypto/device.js";
 
 export {
   cborDecode,
@@ -204,3 +209,4 @@ export * from "./pack/index.js";
 export * from "./scan/index.js";
 export * from "./tree/index.js";
 export * from "./restore/index.js";
+export * from "./backup/index.js";

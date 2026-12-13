@@ -194,10 +194,12 @@ export class TreeBuilder {
         if (c.status === "unchanged" && c.chunks) content = { chunks: c.chunks, size: c.size };
         else if (c.status === "new" || c.status === "changed") content = await this.#o.content(c);
         let meta = base;
-        if (!content && prev?.kind === "file" && prev.chunks) {
+        // Read again: `content` may have found the stored version unusable and dropped it.
+        const last = c.previous;
+        if (!content && last?.kind === "file" && last.chunks) {
           // Its stored version, with that version's mode and time, not today's.
-          content = { chunks: prev.chunks, size: prev.size };
-          meta = { ...base, mode: prev.mode & MAX_MODE, mtime: timespec(prev.mtimeNs) };
+          content = { chunks: last.chunks, size: last.size };
+          meta = { ...base, mode: last.mode & MAX_MODE, mtime: timespec(last.mtimeNs) };
         }
         if (!content) return omit("the file couldn't be read, and no earlier version is stored");
         out.files++;

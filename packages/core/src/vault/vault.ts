@@ -835,6 +835,24 @@ export class UnlockedVault {
     }
   }
 
+  /**
+   * Reads vault.json again if it changed since this session last read it, with every check an
+   * unlock makes (spec §7.4, §7.5): RollbackError, AuthError and the rest if it no longer holds.
+   * A HEAD request tells whether it changed, so an unchanged document isn't downloaded. True if
+   * it had changed. Runs after any update in progress.
+   */
+  refresh(): Promise<boolean> {
+    const run = this.#updates.then(async () => {
+      const info = await this.store.head(VAULT_JSON_KEY);
+      if (info?.etag === this.#etag) return false;
+      const { doc, body, etag } = await this.#readLatest();
+      this.#adopt(doc, etag, body);
+      return true;
+    });
+    this.#updates = run.catch(() => {});
+    return run;
+  }
+
   /** Reads vault.json and makes every check before this session builds on it (spec §7.3, §7.5). */
   async #readLatest(): Promise<{ doc: VaultDocument; body: VaultBody; etag: string }> {
     const { body: bytes, etag } = await readVaultJson(this.store);
