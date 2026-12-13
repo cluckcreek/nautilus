@@ -248,10 +248,11 @@ async function backup(full: boolean): Promise<BackupOutcome> {
   const spoolDir = join(dataDir, "spool", v.vaultId.toString("hex"));
   const run: Run = { abort: new AbortController(), progress: null };
   running = run;
-  // What changed since the last run. A full run takes it too: it covers all of it.
-  const took = await watcher.take();
-  let taken: Taken | null = took;
+  let taken: Taken | null = null;
   try {
+    // What changed since the last run. A full run takes it too: it covers all of it.
+    const took = await watcher.take();
+    taken = took;
     await mkdir(spoolDir, { recursive: true });
     const r = await runBackup(v, v.store, db, roots, {
       device: Buffer.from(deviceId, "hex"),
