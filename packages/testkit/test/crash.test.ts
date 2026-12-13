@@ -94,11 +94,14 @@ describe("backup scenarios exercise what they are for", () => {
     expect(backup!.error!.message).toMatch(/went missing/);
   });
 
-  it("backup-under-exclusive: without faults, the run commits or is kept out by the lock", async () => {
+  it("backup-under-exclusive: without faults, the backup is kept out, then backs up after the prune", async () => {
     const r = await cleanRun("backup-under-exclusive");
     expect(r.violation).toBeUndefined();
-    const [backup] = r.outcomes;
-    expect(backup!.status === "ok" || backup!.error?.name === "LockedError").toBe(true);
+    const [backup, pruner] = r.outcomes;
+    expect(pruner!.reports.find((x) => "pruned" in x)?.pruned).toBeGreaterThan(0);
+    expect(backup!.status).toBe("ok");
+    expect(backup!.reports).toContainEqual({ keptOut: true });
+    expect(backup!.reports).toContainEqual({ committed: "c0:run" });
   });
 
   it("the check finds a snapshot whose chunks no index file places", async () => {

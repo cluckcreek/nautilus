@@ -15,7 +15,15 @@
  * - requires a snapshot for every run that reported success, and at most one per run.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -116,7 +124,7 @@ function mutateSource(dir: string, step: number): void {
 }
 
 /** A temporary folder per run, with a source folder, a state database and a spool per client. */
-async function setupBackup(store: ObjectStore, clients: number, seed: number): Promise<Ctx> {
+async function setupBackup(store: ObjectStore, clients: number, seed = 1): Promise<Ctx> {
   const vaultHash = await backupVault(store);
   const dir = mkdtempSync(join(tmpdir(), "nautilus-crash-"));
   const ctx: Ctx = { dir, vaultHash };
@@ -278,6 +286,8 @@ async function prune(
   v: UnlockedVault,
   device: Uint8Array,
   now: () => number,
+  /** Runs once the exclusive lock is held, before anything is deleted. */
+  held?: () => Promise<void>,
 ): Promise<number | null> {
   let lock;
   try {
@@ -291,7 +301,11 @@ async function prune(
     if (e instanceof LockedError) return null;
     throw e;
   }
+  // A delete that failed may still land later: then the lock stays, to expire, rather than let a
+  // backup in while the outcome is open.
+  let unsure = false;
   try {
+    await held?.();
     const catalog = new VaultCatalog(access(store, v));
     const index = await liveIndex(store, v);
     const packs = await packNames(store);
@@ -304,7 +318,9 @@ async function prune(
     for (const p of packs) {
       if (keep.has(p)) continue;
       await lock.verifyHeld();
+      unsure = true;
       await store.delete(packKey(p));
+      unsure = false;
       deleted++;
     }
     const left = await packNames(store);
@@ -321,12 +337,14 @@ async function prune(
       );
       if (file.packs.every((p) => !left.has(toHex(p.pack)))) {
         await lock.verifyHeld();
+        unsure = true;
         await store.delete(indexKey(name));
+        unsure = false;
       }
     }
     return deleted;
   } finally {
-    await lock.release().catch(() => {});
+    if (!unsure) await lock.release().catch(() => {});
   }
 }
 
@@ -415,19 +433,22 @@ async function committedBackup(
 
 // ---- scenarios ----
 
-let seedCounter = 0;
-/** Sources differ between runs; their content doesn't steer the faults, so any seed will do. */
-const nextSeed = () => ++seedCounter;
-
-const PAUSED = "test/paused";
-const PRUNED = "test/pruned";
+/** Coordination between clients, through files: the store's operations are the ones under test. */
+const mark = (ctx: Ctx, name: string) => writeFileSync(join(ctx.dir as string, `mark-${name}`), "");
+const marked = (ctx: Ctx, name: string) => existsSync(join(ctx.dir as string, `mark-${name}`));
+/** Waits up to `ms` for any of `names`; true if one appeared. */
+async function waitFor(ctx: Ctx, names: string[], ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(5))
+    if (names.some((n) => marked(ctx, n))) return true;
+  return false;
+}
 
 export const backupScenarios: Record<string, Scenario> = {
   "backup-run": {
     name: "backup-run",
     description: "One device backs up a folder.",
     clients: 1,
-    setup: (store) => setupBackup(store, 1, nextSeed()),
+    setup: (store) => setupBackup(store, 1),
     teardown,
     async run({ store, ctx, client, report }) {
       await committedBackup(store, ctx, client, `c${client}:run`, report);
@@ -439,7 +460,7 @@ export const backupScenarios: Record<string, Scenario> = {
     name: "backup-resume",
     description: "One device backs up, changes its folder and backs up again; then reruns.",
     clients: 1,
-    setup: (store) => setupBackup(store, 1, nextSeed()),
+    setup: (store) => setupBackup(store, 1),
     teardown,
     async run({ store, ctx, client, report }) {
       await committedBackup(store, ctx, client, `c${client}:r1`, report);
@@ -453,7 +474,7 @@ export const backupScenarios: Record<string, Scenario> = {
     name: "backup-concurrent",
     description: "Two devices back up into one vault at once, twice each.",
     clients: 2,
-    setup: (store) => setupBackup(store, 2, nextSeed()),
+    setup: (store) => setupBackup(store, 2),
     teardown,
     async run({ store, ctx, client, report }) {
       await committedBackup(store, ctx, client, `c${client}:r1`, report);
@@ -470,38 +491,45 @@ export const backupScenarios: Record<string, Scenario> = {
     clients: 2,
     // The backup must notice its packs went while its lock was lost, and stop.
     allowedErrors: ["NautilusError", "LockLostError", "LockedError"],
-    setup: (store) => setupBackup(store, 1, nextSeed()),
+    setup: (store) => setupBackup(store, 1),
     teardown,
     async run({ store, ctx, client, report }) {
       if (client === 0) {
         // Its clock jumps 45 minutes at the pause: the lock (30 minutes) has expired, by its own
         // clock and, with clock slack (10 minutes), by everyone else's.
         let shift = 0;
-        await committedBackup(store, ctx, 0, "c0:run", report, {
-          now: () => Date.now() + shift,
-          test: {
-            hook: async (step) => {
-              if (step !== "uploaded") return;
-              shift = 45 * MINUTE;
-              await store.putIfAbsent(PAUSED, Buffer.from("paused"));
-              // Asleep until the prune is done, or long enough for it to have been.
-              for (let i = 0; i < 100 && !(await store.head(PRUNED)); i++) await sleep(10);
+        try {
+          await committedBackup(store, ctx, 0, "c0:run", report, {
+            now: () => Date.now() + shift,
+            test: {
+              hook: async (step) => {
+                if (step !== "uploaded") return;
+                shift = 45 * MINUTE;
+                mark(ctx, "paused");
+                // Asleep until the prune is done (or failed), or long enough for it to have been.
+                await waitFor(ctx, ["pruned", "pruner-gone"], 10_000);
+              },
             },
-          },
-        });
+          });
+        } finally {
+          mark(ctx, "backup-gone"); // in-process; a killed process writes nothing
+        }
         return;
       }
       // The prune runs on a device whose clock agrees with the sleeper's after the pause.
-      const v = await (await openVault(store)).unlockWithPassphrase(PASS);
       try {
-        let paused = false;
-        for (let i = 0; i < 300 && !(paused = !!(await store.head(PAUSED))); i++) await sleep(10);
-        if (!paused) return;
-        const deleted = await prune(store, v, DEVICES[1]!, () => Date.now() + 45 * MINUTE);
-        report({ pruned: deleted ?? -1 });
-        await store.putIfAbsent(PRUNED, Buffer.from("pruned"));
+        const v = await (await openVault(store)).unlockWithPassphrase(PASS);
+        try {
+          await waitFor(ctx, ["paused", "backup-gone"], 5_000);
+          if (!marked(ctx, "paused")) return;
+          const deleted = await prune(store, v, DEVICES[1]!, () => Date.now() + 45 * MINUTE);
+          report({ pruned: deleted ?? -1 });
+          mark(ctx, "pruned");
+        } finally {
+          v.lock();
+        }
       } finally {
-        v.lock();
+        mark(ctx, "pruner-gone");
       }
     },
     check: (c) => checkBackups(c, [0]),
@@ -510,38 +538,69 @@ export const backupScenarios: Record<string, Scenario> = {
   "backup-under-exclusive": {
     name: "backup-under-exclusive",
     description:
-      "A device backs up while a prune takes the exclusive lock, with packs and index files of an earlier failed run in the bucket.",
+      "A prune holds the exclusive lock, with packs and index files of an earlier failed run in the bucket: a backup is kept out, then backs up once the prune is done.",
     clients: 2,
     allowedErrors: ["LockedError"],
     async setup(store) {
-      const ctx = await setupBackup(store, 1, nextSeed());
-      // An earlier run of this device that stopped after its index files: packs no snapshot
-      // names, which its state database knows as stored.
-      await backUp(store, ctx, 0, "c0:failed", {
-        test: {
-          hook: (step) => {
-            if (step === "indexed") throw new Error("stopped after indexing");
+      const ctx = await setupBackup(store, 1);
+      try {
+        // An earlier run of this device that stopped after its index files: packs no snapshot
+        // names, which its state database knows as stored.
+        await backUp(store, ctx, 0, "c0:failed", {
+          test: {
+            hook: (step) => {
+              if (step === "indexed") throw new Error("stopped after indexing");
+            },
           },
-        },
-      }).then(
-        () => {
-          throw new Error("the setup run committed");
-        },
-        (e: Error) => {
-          if (e.message !== "stopped after indexing") throw e;
-        },
-      );
-      return ctx;
+        }).then(
+          () => {
+            throw new Error("the setup run committed");
+          },
+          (e: Error) => {
+            if (e.message !== "stopped after indexing") throw e;
+          },
+        );
+        return ctx;
+      } catch (e) {
+        teardown(ctx);
+        throw e;
+      }
     },
     teardown,
     async run({ store, ctx, client, report }) {
-      if (client === 0) return committedBackup(store, ctx, 0, "c0:run", report);
-      const v = await (await openVault(store)).unlockWithPassphrase(PASS);
+      if (client === 0) {
+        await waitFor(ctx, ["locked", "pruner-gone"], 10_000);
+        // While the prune holds its lock: kept out (unless the prune already stopped).
+        try {
+          await committedBackup(store, ctx, 0, "c0:first", report, {
+            lock: { attempts: 2, backoffMs: 1, maxBackoffMs: 1 },
+          });
+        } catch (e) {
+          if ((e as Error).name !== "LockedError") throw e;
+          report({ keptOut: true });
+        } finally {
+          mark(ctx, "tried");
+        }
+        // Once the prune is done, against a bucket without the packs the state database knows.
+        await waitFor(ctx, ["pruned", "pruner-gone"], 10_000);
+        await committedBackup(store, ctx, 0, "c0:run", report);
+        return;
+      }
       try {
-        const deleted = await prune(store, v, DEVICES[1]!, Date.now);
-        report({ pruned: deleted ?? -1 });
+        const v = await (await openVault(store)).unlockWithPassphrase(PASS);
+        try {
+          const deleted = await prune(store, v, DEVICES[1]!, Date.now, async () => {
+            mark(ctx, "locked");
+            // Holds the lock while the backup tries for it.
+            await waitFor(ctx, ["tried"], 2_000);
+          });
+          report({ pruned: deleted ?? -1 });
+          mark(ctx, "pruned");
+        } finally {
+          v.lock();
+        }
       } finally {
-        v.lock();
+        mark(ctx, "pruner-gone");
       }
     },
     check: (c) => checkBackups(c, [0]),
