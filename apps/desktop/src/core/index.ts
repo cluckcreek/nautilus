@@ -20,6 +20,7 @@ import {
   type UnlockedVault,
   type VaultAnchor,
 } from "@nautilus/core";
+import { subscribe } from "@parcel/watcher";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { VaultInfo } from "../shared/api.js";
@@ -30,16 +31,44 @@ import type {
   CoreResponse,
   CoreResults,
   BackupOutcome,
+  CoreEvent,
   BackupProgressInfo,
   DeviceInfo,
   Known,
   StorageConfig,
 } from "../shared/core-protocol.js";
+import { ChangeWatcher, DEFAULT_DEBOUNCE_MS, type Taken } from "./watcher.js";
 
 /** Where state databases live: one per vault, `<vault id hex>.db`. Main passes it on the command line. */
 const stateDir = process.argv
   .find((a) => a.startsWith("--state-dir="))
   ?.slice("--state-dir=".length);
+/** How long the watcher gathers changes before asking for a run. Main passes it in tests only. */
+const debounceMs = Number(
+  process.argv.find((a) => a.startsWith("--watch-debounce-ms="))?.slice(19) ?? DEFAULT_DEBOUNCE_MS,
+);
+
+/**
+ * Watches the roots while the vault is open (M1-15). A batch of changes tells main, whose
+ * scheduler starts a run; the run walks only what changed.
+ */
+const watcher = new ChangeWatcher({
+  subscribe,
+  onBatch: () => process.parentPort.postMessage({ event: "changes" } satisfies CoreEvent),
+  // Backups write the app's own folder: its changes must not start more backups.
+  ignore: stateDir ? [dirname(stateDir)] : [],
+  debounceMs,
+  onError: (dir, e) => console.warn(`watching ${dir}: ${e.message}`),
+});
+
+/** Watches the open vault's roots, as the state database lists them now. */
+function watchRoots(): void {
+  if (!state) return;
+  void watcher
+    .watch(state.listRoots())
+    .catch((e: unknown) => console.warn(`watching the roots failed: ${(e as Error).message}`));
+}
+
 /** The open vault's state database. It holds no keys, but closes with the vault. */
 let state: StateDb | null = null;
 
@@ -105,6 +134,7 @@ function openState(v: UnlockedVault): void {
     return;
   }
   state = opened.db;
+  watchRoots();
   if (typeof opened.status === "object")
     console.warn(`state database replaced: ${opened.status.replaced}`);
   // Until a rebuild finishes (it may have been cut short by a lock, a quit or the network), run it.
@@ -125,6 +155,8 @@ let running: Run | null = null;
 
 function lock(): void {
   running?.abort.abort();
+  // Changes while locked go unseen: the watch starts afresh (with a full scan) at the next unlock.
+  void watcher.stop();
   state?.close();
   state = null;
   noteAnchor();
@@ -181,7 +213,7 @@ export const wakeEvents = new EventTarget();
  * One backup run of every root (M1-14). Main's scheduler decides when; this refuses a second run
  * at once. "locked": the vault isn't open, so nothing ran.
  */
-async function backup(): Promise<BackupOutcome> {
+async function backup(full: boolean): Promise<BackupOutcome> {
   if (running) throw new Error("a backup is already running");
   if (!vault || vault.locked) return { outcome: "locked" };
   const v = vault;
@@ -198,12 +230,17 @@ async function backup(): Promise<BackupOutcome> {
   const spoolDir = join(dataDir, "spool", v.vaultId.toString("hex"));
   const run: Run = { abort: new AbortController(), progress: null };
   running = run;
+  // What changed since the last run. A full run takes it too: it covers all of it.
+  const took = watcher.take();
+  let taken: Taken | null = took;
   try {
     await mkdir(spoolDir, { recursive: true });
     const r = await runBackup(v, v.store, db, roots, {
       device: Buffer.from(deviceId, "hex"),
       spoolDir,
       excludedPaths: [dataDir],
+      // Roots not in the map (not watched since their last full scan) are walked whole.
+      ...(full ? {} : { changed: took.changed }),
       signal: run.abort.signal,
       wake: wakeEvents,
       onProgress: (p) =>
@@ -215,6 +252,9 @@ async function backup(): Promise<BackupOutcome> {
           packs: p.packs,
         }),
     });
+    taken = null;
+    // Folders may have been added or removed since: watch what's there now.
+    watchRoots();
     return {
       outcome: "done",
       snapshot: r.snapshot,
@@ -229,6 +269,8 @@ async function backup(): Promise<BackupOutcome> {
       return vault !== v || v.locked ? { outcome: "locked" } : { outcome: "cancelled" };
     throw e;
   } finally {
+    // A run that didn't finish leaves what it took for the next one.
+    taken?.putBack();
     if (running === run) running = null;
   }
 }
@@ -320,10 +362,8 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
     wakeEvents.dispatchEvent(new Event("wake"));
   },
 
-  // `full` will matter once the watcher (M1-15) narrows runs that aren't; until then every run
-  // walks everything.
-  async backup() {
-    return backup();
+  async backup(o) {
+    return backup(o.full);
   },
 
   async cancelBackup() {

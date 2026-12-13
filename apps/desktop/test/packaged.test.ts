@@ -1,7 +1,8 @@
 /**
  * Smoke test of the packaged build (release/linux-unpacked, from `pnpm dist:dir`): it starts,
  * shows the first screen, and its core process loads @nautilus/core and the native modules
- * from the asar. The packaged app ignores every test override, so this talks to real AWS with
+ * from the asar (sodium-native, zstd-napi, node:sqlite, and @parcel/watcher: the core imports it
+ * as it starts, so a missing binary would end the process and the AWS check below would fail). The packaged app ignores every test override, so this talks to real AWS with
  * a made-up key and expects to be told the key is wrong. Run with `pnpm test:packaged`.
  *
  * Playwright can't attach to the main process (the inspect fuse is off), so this drives the

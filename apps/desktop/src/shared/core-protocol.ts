@@ -96,6 +96,14 @@ export interface CoreResults {
 
 export type CoreMethod = keyof CoreCalls;
 
+/**
+ * What the core process tells main unasked. "changes": the watcher gathered a batch of changes,
+ * so a backup run is due.
+ */
+export interface CoreEvent {
+  event: "changes";
+}
+
 export interface CoreRequest<M extends CoreMethod = CoreMethod> {
   id: number;
   method: M;

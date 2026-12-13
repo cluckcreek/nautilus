@@ -51,6 +51,8 @@ const testEnv = {
   userData: dev ? process.env.NAUTILUS_USER_DATA : undefined,
   endpoint: dev ? process.env.NAUTILUS_TEST_S3_ENDPOINT : undefined,
   fastKdf: dev && process.env.NAUTILUS_TEST_FAST_KDF === "1",
+  /** How long the watcher gathers changes before a run (default 30 s). */
+  watchDebounceMs: dev ? process.env.NAUTILUS_TEST_WATCH_DEBOUNCE_MS : undefined,
 };
 if (testEnv.userData) app.setPath("userData", testEnv.userData);
 
@@ -136,9 +138,18 @@ function lockDownSessions(): void {
 let secrets: SafeStorageSecretStore;
 let config: ConfigFile;
 let keychainProblem: string | null = null;
-const core = new CoreHost(join(here, "core.js"), remember, [
-  `--state-dir=${join(app.getPath("userData"), "state")}`,
-]);
+const core = new CoreHost(
+  join(here, "core.js"),
+  remember,
+  [
+    `--state-dir=${join(app.getPath("userData"), "state")}`,
+    ...(testEnv.watchDebounceMs ? [`--watch-debounce-ms=${testEnv.watchDebounceMs}`] : []),
+  ],
+  // The watcher saw files change: a run that walks only those (M1-15).
+  (e) => {
+    if (e.event === "changes") scheduler?.trigger({ full: false, reason: "changes" });
+  },
+);
 let configured = false;
 let window: BrowserWindow | null = null;
 
