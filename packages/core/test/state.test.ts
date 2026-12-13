@@ -94,7 +94,18 @@ describe("StateDb", () => {
       chunks: [id(2), id(3)],
     };
     db.putFile(file);
-    expect(db.getFile(r.id, file.path)).toEqual({ ...file, path: new Uint8Array(file.path) });
+    expect(db.getFile(r.id, file.path)).toEqual({
+      ...file,
+      path: new Uint8Array(file.path),
+      tree: null,
+    });
+    // A folder keeps the tree page IDs it was stored as (M1-08).
+    const folder = { ...file, path: Buffer.from("d"), kind: "dir" as const, chunks: null };
+    db.putFile({ ...folder, tree: [id(4), id(5)] });
+    expect(db.getFile(r.id, folder.path)?.tree).toEqual([id(4), id(5)]);
+    db.putFile(folder);
+    expect(db.getFile(r.id, folder.path)?.tree).toBeNull();
+    db.deleteFile(r.id, folder.path);
     db.putFile({ ...file, chunks: null, size: 0 });
     expect(db.getFile(r.id, file.path)?.chunks).toBeNull();
     db.putFile({ ...file, path: Buffer.from("a") });

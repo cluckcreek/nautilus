@@ -38,8 +38,8 @@ import {
  * - `changed`: files and symlinks whose stored state differs, and every directory that was
  *   walked (a folder's own times say nothing of its contents): build its tree afresh.
  * - `unchanged`: files and symlinks whose stored state matches. Files keep `chunks` from it.
- * - `reused`: a directory outside the changed subtrees given to the scan. It wasn't walked; only
- *   this status means its previous tree may be reused as is.
+ * - `reused`: a directory outside the changed subtrees given to the scan, whose stored tree page
+ *   IDs are known. It wasn't walked; only this status means its previous tree may be reused.
  * - `unreadable`: something the OS wouldn't let us read (or that changed under every read). It
  *   stays at its previous version (from the previous snapshot's tree), or is left out if new.
  */
@@ -401,7 +401,8 @@ export class Scanner {
       } else {
         this.stats.dirs++;
         if (prev) e.status = "changed"; // a folder's times say nothing of its contents
-        if (prev?.kind === "dir" && !this.#relevant(rel)) {
+        // Reused only if its stored pages are known; otherwise it's walked like any other.
+        if (prev?.kind === "dir" && prev.tree?.length && !this.#relevant(rel)) {
           e.status = "reused";
           this.stats.reused++;
         } else {
