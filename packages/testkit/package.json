@@ -13,9 +13,11 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "crash": "tsc -b && node dist/cli.js"
+    "crash": "tsc -b && node dist/cli.js",
+    "bench": "tsc -b && node --expose-gc dist/bench-cli.js"
   },
   "dependencies": {
-    "@nautilus/core": "workspace:*"
+    "@nautilus/core": "workspace:*",
+    "@aws-sdk/client-s3": "^3"
   }
 }

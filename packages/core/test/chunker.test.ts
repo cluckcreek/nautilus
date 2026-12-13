@@ -159,6 +159,17 @@ describe("chunker edge cases", () => {
     expect(worst).toBeLessThanOrEqual(2 * MAX_CHUNK);
   });
 
+  it("streams of about 1 MiB (where its buffer starts) cut as when whole", async () => {
+    const M = 1024 * 1024;
+    for (const n of [M - 1, M, M + 1, 3 * M + 17, 20 * M]) {
+      const data = seeded(n.toString(16).padStart(8, "0"), n);
+      for (const piece of [M, 65_536, 999_983, n])
+        expect(await streamCuts(data, () => piece), `${n} in pieces of ${piece}`).toEqual(
+          chunker.cutPoints(data),
+        );
+    }
+  });
+
   it("stops reading its source when the consumer stops", async () => {
     let closed = false;
     async function* source() {
