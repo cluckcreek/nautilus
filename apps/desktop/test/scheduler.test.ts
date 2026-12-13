@@ -86,7 +86,11 @@ describe("Scheduler", () => {
     expect(runs[0]!.req).toEqual({ full: true, reason: "schedule" });
     await time.advance(10 * MIN);
     await runs[0]!.finish("done");
-    expect(finished[0]!.times).toEqual({ lastRun: time.now, lastFullScan: time.now });
+    expect(finished[0]!.times).toEqual({
+      lastRun: time.now,
+      lastFullScan: time.now,
+      lastWalk: time.now,
+    });
     expect(s.status().next).toBe(time.now + HOUR);
 
     await time.advance(HOUR - 1);
@@ -234,7 +238,7 @@ describe("Scheduler", () => {
     expect(s.status()).toMatchObject({ lastOutcome: "failed", lastError: "the network is down" });
     expect(finished[0]!.outcome).toBe("failed");
     // A full scan that failed isn't one: the next run is full again.
-    expect(finished[0]!.times).toEqual({ lastRun: time.now });
+    expect(finished[0]!.times).toEqual({ lastRun: time.now, lastWalk: time.now });
     await time.advance(HOUR - 1);
     expect(runs).toHaveLength(1);
     await time.advance(1);
@@ -284,5 +288,80 @@ describe("Scheduler", () => {
     expect(s.status().next).toBe(t0 + HOUR);
     await time.advance(HOUR);
     expect(runs).toHaveLength(1);
+  });
+
+  it("a run for changes alone waits out the gap after the last run; others don't", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs } = setup({ lastRun: t0, lastFullScan: t0, changesGapMs: 5 * MIN });
+    s.start();
+    s.trigger({ full: false, reason: "changes" });
+    expect(runs).toHaveLength(0);
+    expect(s.status().queued).toEqual({ full: false, reason: "changes" });
+    await time.advance(5 * MIN);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.req).toEqual({ full: false, reason: "changes" });
+    await runs[0]!.finish("done");
+
+    // Changes again: held; then Back up now takes them along at once.
+    s.trigger({ full: false, reason: "changes" });
+    expect(runs).toHaveLength(1);
+    s.backupNow();
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.req.reason).toBe("manual");
+    await runs[1]!.finish("done");
+    await time.advance(10 * MIN);
+    expect(runs).toHaveLength(2); // the held changes went with it
+  });
+
+  it("changes that came during a run wait out the gap after it", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs } = setup({
+      lastRun: t0 - HOUR,
+      lastFullScan: t0,
+      changesGapMs: 5 * MIN,
+    });
+    s.start();
+    s.trigger({ full: false, reason: "changes" });
+    expect(runs).toHaveLength(1);
+    s.trigger({ full: false, reason: "changes" });
+    await time.advance(MIN);
+    await runs[0]!.finish("done");
+    expect(runs).toHaveLength(1);
+    await time.advance(5 * MIN);
+    expect(runs).toHaveLength(2);
+  });
+
+  it("a scheduled run and changes merge into a scheduled run (which walks everything)", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, runs } = setup({ lastRun: t0, lastFullScan: t0 });
+    s.start();
+    s.backupNow();
+    s.trigger({ full: false, reason: "changes" });
+    s.trigger({ full: false, reason: "schedule" });
+    await runs[0]!.finish("done");
+    expect(runs[1]!.req).toEqual({ full: false, reason: "schedule" });
+  });
+
+  it("runs for changes don't put off the hourly run that walks everything", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs, finished } = setup({
+      lastRun: t0,
+      lastWalk: t0,
+      lastFullScan: t0,
+      changesGapMs: 5 * MIN,
+    });
+    s.start();
+    // A file that never stops changing: the watcher asks every 5 minutes.
+    for (let i = 0; i < 24; i++) {
+      await time.advance(5 * MIN);
+      s.trigger({ full: false, reason: "changes" });
+      const last = runs.at(-1);
+      if (last && !finished.some((f) => f.req === last.req)) await last.finish("done");
+    }
+    const scheduled = runs.filter((r) => r.req.reason === "schedule");
+    expect(scheduled.length).toBeGreaterThanOrEqual(1);
+    expect(finished.find((f) => f.req.reason === "schedule")!.times).toMatchObject({
+      lastWalk: expect.any(Number),
+    });
   });
 });

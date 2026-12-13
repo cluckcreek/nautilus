@@ -39,7 +39,7 @@ import {
   type Results,
 } from "../shared/api.js";
 import type { DeviceInfo, Known, StorageConfig } from "../shared/core-protocol.js";
-import { DEFAULT_SCHEDULE, Scheduler, type RunOutcome } from "./scheduler.js";
+import { DEFAULT_SCHEDULE, Scheduler, walksAll, type RunOutcome } from "./scheduler.js";
 import { ConfigFile, type Config } from "./config.js";
 import { CoreError, CoreHost } from "./core-host.js";
 import { SafeStorageSecretStore } from "./secret-store.js";
@@ -51,6 +51,10 @@ const testEnv = {
   userData: dev ? process.env.NAUTILUS_USER_DATA : undefined,
   endpoint: dev ? process.env.NAUTILUS_TEST_S3_ENDPOINT : undefined,
   fastKdf: dev && process.env.NAUTILUS_TEST_FAST_KDF === "1",
+  /** How long the watcher gathers changes before a run (default 30 s). */
+  watchDebounceMs: dev ? process.env.NAUTILUS_TEST_WATCH_DEBOUNCE_MS : undefined,
+  /** Least time between a run and one asked for by changes alone (default 5 minutes). */
+  changesGapMs: dev ? Number(process.env.NAUTILUS_TEST_CHANGES_GAP_MS ?? NaN) : NaN,
 };
 if (testEnv.userData) app.setPath("userData", testEnv.userData);
 
@@ -136,9 +140,18 @@ function lockDownSessions(): void {
 let secrets: SafeStorageSecretStore;
 let config: ConfigFile;
 let keychainProblem: string | null = null;
-const core = new CoreHost(join(here, "core.js"), remember, [
-  `--state-dir=${join(app.getPath("userData"), "state")}`,
-]);
+const core = new CoreHost(
+  join(here, "core.js"),
+  remember,
+  [
+    `--state-dir=${join(app.getPath("userData"), "state")}`,
+    ...(testEnv.watchDebounceMs ? [`--watch-debounce-ms=${testEnv.watchDebounceMs}`] : []),
+  ],
+  // The watcher saw files change: a run that walks only those (M1-15).
+  (e) => {
+    if (e.event === "changes") scheduler?.trigger({ full: false, reason: "changes" });
+  },
+);
 let configured = false;
 let window: BrowserWindow | null = null;
 
@@ -239,7 +252,8 @@ function updateConfig(f: (c: Config) => Config): Promise<void> {
 
 /** The config without the backup run times, which belong to the vault they were for. */
 function withoutRunTimes(c: Config): Config {
-  const { lastRun: _r, lastFullScan: _f, ...rest } = c;
+  const { lastRun: _r, lastFullScan: _f, lastWalk: _w, ...rest } = c;
+  void _w;
   void _r;
   void _f;
   return rest;
@@ -256,7 +270,11 @@ async function startScheduler(): Promise<void> {
     settings: c.schedule ?? DEFAULT_SCHEDULE,
     ...(c.lastRun !== undefined ? { lastRun: c.lastRun } : {}),
     ...(c.lastFullScan !== undefined ? { lastFullScan: c.lastFullScan } : {}),
-    run: (r) => runBackup(r.full),
+    ...(c.lastWalk !== undefined ? { lastWalk: c.lastWalk } : {}),
+    // Only a run that changes alone asked for walks just what the watcher saw (M1-15): the rest
+    // walk everything, so anything a watch missed is caught by the next scheduled run.
+    run: (r) => runBackup(walksAll(r)),
+    ...(Number.isFinite(testEnv.changesGapMs) ? { changesGapMs: testEnv.changesGapMs } : {}),
     onFinished: (_r, _outcome, times) =>
       void updateConfig((c) => ({ ...c, ...times })).catch((e: unknown) =>
         console.warn(`saving the backup times failed: ${(e as Error).message}`),

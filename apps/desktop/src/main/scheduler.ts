@@ -20,7 +20,11 @@ export type RunReason = "schedule" | "manual" | "changes";
 export interface RunRequest {
   /** Walk every folder rather than only changed ones. */
   full: boolean;
-  /** Why, for the status shown: the most urgent of the requests it stands for. */
+  /**
+   * Why: the strongest of the requests it stands for (manual, then schedule, then changes). Only a
+   * run asked for by changes alone may walk just what the watcher saw (main decides); one that
+   * stands for a scheduled run too walks everything.
+   */
   reason: RunReason;
 }
 
@@ -30,26 +34,47 @@ export interface RunRequest {
  */
 export type RunOutcome = "done" | "nothing" | "failed" | "locked" | "cancelled";
 
+/**
+ * Whether a run walks every folder: all but those asked for by changes alone, which walk only what
+ * the watcher saw (M1-15). Main passes this to the core as `full`.
+ */
+export const walksAll = (r: RunRequest): boolean => r.full || r.reason !== "changes";
+
 export interface SchedulerOptions {
   settings: ScheduleSettings;
   /** When the last run finished (ms since the epoch), and the last full one. */
   lastRun?: number;
   lastFullScan?: number;
+  /**
+   * When the last run that walked everything finished: the schedule counts from it, so runs for
+   * changes don't put off the walk that catches what a watch missed. Default: `lastRun`.
+   */
+  lastWalk?: number;
   run(r: RunRequest): Promise<RunOutcome>;
   /** After each run that did run: persist the times. */
   onFinished?(
     r: RunRequest,
     outcome: RunOutcome,
-    times: { lastRun: number; lastFullScan?: number },
+    times: { lastRun: number; lastWalk?: number; lastFullScan?: number },
   ): void;
+  /**
+   * Least time between the end of a run and a run asked for by changes alone (default 5 minutes),
+   * so a folder that never stops changing doesn't start a run every 30 seconds.
+   */
+  changesGapMs?: number;
   now?: () => number;
   setTimer?: (f: () => void, ms: number) => unknown;
   clearTimer?: (t: unknown) => void;
 }
 
+export const DEFAULT_CHANGES_GAP_MS = 5 * 60_000;
+
 export interface SchedulerStatus {
   running: RunRequest | null;
-  /** A run asked for while one was going: it starts when that ends. */
+  /**
+   * A run asked for while one was going (it starts when that ends), or by changes too soon after
+   * the last run (it starts when the gap is over).
+   */
   queued: RunRequest | null;
   /** A run waiting for the vault to be unlocked. */
   waitingForUnlock: RunRequest | null;
@@ -61,7 +86,7 @@ export interface SchedulerStatus {
   lastError: string | null;
 }
 
-const URGENCY: Record<RunReason, number> = { schedule: 0, changes: 1, manual: 2 };
+const URGENCY: Record<RunReason, number> = { changes: 0, schedule: 1, manual: 2 };
 
 /** One request standing for both: full if either is, and the more urgent reason. */
 function merge(a: RunRequest | null, b: RunRequest): RunRequest {
@@ -77,11 +102,15 @@ export class Scheduler {
   #settings: ScheduleSettings;
   #lastRun: number | null;
   #lastFullScan: number | null;
+  #lastWalk: number | null;
   #lastOutcome: Exclude<RunOutcome, "locked"> | null = null;
   #lastError: string | null = null;
   #running: RunRequest | null = null;
   #queued: RunRequest | null = null;
   #waiting: RunRequest | null = null;
+  /** A run asked for by changes, held until the gap after the last run is over. */
+  #deferred: RunRequest | null = null;
+  #deferTimer: unknown = null;
   #timer: unknown = null;
   #next: number | null = null;
   #started = false;
@@ -95,6 +124,7 @@ export class Scheduler {
     this.#settings = { ...o.settings };
     this.#lastRun = o.lastRun ?? null;
     this.#lastFullScan = o.lastFullScan ?? null;
+    this.#lastWalk = o.lastWalk ?? o.lastRun ?? null;
   }
 
   get #now(): number {
@@ -115,6 +145,7 @@ export class Scheduler {
     this.#started = false;
     this.#queued = null;
     this.#waiting = null;
+    this.#undefer();
     this.#disarm();
   }
 
@@ -123,7 +154,7 @@ export class Scheduler {
    * Callers lock the vault first, so a run under way ends "locked" and can't write old times back.
    */
   reset(): void {
-    this.#lastRun = this.#lastFullScan = null;
+    this.#lastRun = this.#lastFullScan = this.#lastWalk = null;
     this.#lastOutcome = this.#lastError = null;
     if (this.#started && !this.#running) this.#arm();
   }
@@ -140,7 +171,35 @@ export class Scheduler {
       this.#queued = merge(this.#queued, r);
       return;
     }
-    this.#begin(merge(this.#waiting, r));
+    this.#launch(merge(this.#waiting, r));
+  }
+
+  /** Starts a run now, unless changes alone asked for it too soon after the last: then later. */
+  #launch(r: RunRequest): void {
+    const all = merge(this.#deferred, r);
+    const gap = this.#o.changesGapMs ?? DEFAULT_CHANGES_GAP_MS;
+    const left = this.#lastRun === null ? 0 : this.#lastRun + gap - this.#now;
+    if (all.reason === "changes" && left > 0 && !this.#waiting) {
+      this.#deferred = all;
+      this.#deferTimer ??= (this.#o.setTimer ?? ((f: () => void, ms: number) => setTimeout(f, ms)))(
+        () => {
+          this.#deferTimer = null;
+          const d = this.#deferred;
+          this.#deferred = null;
+          if (d) this.trigger(d);
+        },
+        Math.min(left, gap),
+      );
+      return;
+    }
+    this.#undefer();
+    this.#begin(all);
+  }
+
+  #undefer(): void {
+    if (this.#deferTimer !== null) (this.#o.clearTimer ?? clearTimeout)(this.#deferTimer as never);
+    this.#deferTimer = null;
+    this.#deferred = null;
   }
 
   /** The vault was unlocked: a run that was waiting for it starts. */
@@ -169,7 +228,7 @@ export class Scheduler {
   status(): SchedulerStatus {
     return {
       running: this.#running && { ...this.#running },
-      queued: this.#queued && { ...this.#queued },
+      queued: (this.#queued ?? this.#deferred) && { ...(this.#queued ?? this.#deferred)! },
       waitingForUnlock: this.#waiting && { ...this.#waiting },
       next: this.#next,
       lastRun: this.#lastRun,
@@ -206,7 +265,8 @@ export class Scheduler {
     const interval = this.#settings.intervalMinutes * 60_000;
     const now = this.#now;
     // A last run "in the future" means the clock went back: count from now, not from then.
-    const due = this.#lastRun === null ? now : Math.min(this.#lastRun, now) + interval;
+    // Counted from the last run that walked everything: runs for changes don't put it off.
+    const due = this.#lastWalk === null ? now : Math.min(this.#lastWalk, now) + interval;
     this.#next = Math.max(due, now);
     const set = this.#o.setTimer ?? ((f: () => void, ms: number) => setTimeout(f, ms));
     this.#timer = set(() => {
@@ -253,14 +313,17 @@ export class Scheduler {
       const at = this.#now;
       this.#lastRun = at;
       if (r.full && outcome === "done") this.#lastFullScan = at;
+      if (walksAll(r)) this.#lastWalk = at;
       this.#o.onFinished?.(r, outcome, {
         lastRun: at,
         ...(this.#lastFullScan !== null ? { lastFullScan: this.#lastFullScan } : {}),
+        ...(this.#lastWalk !== null ? { lastWalk: this.#lastWalk } : {}),
       });
     }
     const q = this.#queued;
     this.#queued = null;
-    if (q) this.#begin(q);
-    else this.#arm();
+    if (q) this.#launch(q);
+    // A run held for the gap may have started meanwhile; the schedule waits for it.
+    if (!this.#running) this.#arm();
   }
 }

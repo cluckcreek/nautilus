@@ -3,6 +3,7 @@ import type { DocumentId, VaultAnchor } from "@nautilus/core";
 import type { ErrorInfo } from "../shared/api.js";
 import type {
   CoreCalls,
+  CoreEvent,
   CoreMethod,
   CoreResponse,
   CoreResults,
@@ -36,9 +37,12 @@ export class CoreHost {
     readonly saveAnchor: (a: VaultAnchor, bucket: string) => Promise<void>,
     /** Command-line arguments for the core process. */
     readonly args: readonly string[] = [],
+    /** Events the core process sends unasked. */
+    readonly onEvent: (e: CoreEvent) => void = () => {},
   ) {}
 
-  async #receive(m: CoreResponse): Promise<void> {
+  async #receive(m: CoreResponse | CoreEvent): Promise<void> {
+    if ("event" in m) return this.onEvent(m);
     const p = this.#pending.get(m.id);
     if (!p) return;
     this.#pending.delete(m.id);
@@ -53,7 +57,7 @@ export class CoreHost {
   #start(): UtilityProcess {
     if (this.#child) return this.#child;
     const child = utilityProcess.fork(this.entry, [...this.args], { serviceName: "Nautilus core" });
-    child.on("message", (m: CoreResponse) => void this.#receive(m));
+    child.on("message", (m: CoreResponse | CoreEvent) => void this.#receive(m));
     child.on("exit", (code) => {
       this.#child = null;
       for (const p of this.#pending.values())

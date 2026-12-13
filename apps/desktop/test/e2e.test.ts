@@ -55,6 +55,8 @@ async function launch(userData: string, extraArgs: string[] = []) {
       NAUTILUS_USER_DATA: userData,
       NAUTILUS_TEST_S3_ENDPOINT: endpoint,
       NAUTILUS_TEST_FAST_KDF: "1",
+      NAUTILUS_TEST_WATCH_DEBOUNCE_MS: "500",
+      NAUTILUS_TEST_CHANGES_GAP_MS: "0",
     },
   });
   open.push(app);
@@ -328,6 +330,31 @@ describe.runIf(enabled)("desktop app", () => {
       new ListObjectsV2Command({ Bucket: bucket, Prefix: "snapshots/" }),
     );
     expect(listed.KeyCount).toBe(1);
+
+    // The watcher (M1-15): a change in the folder starts a run by itself, soon after.
+    const snapshots = async () =>
+      (await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: "snapshots/" }))).KeyCount;
+    for (const [n, write] of [
+      [2, () => writeFileSync(join(source, "docs", "b.txt"), "a new file\n")],
+      [3, () => writeFileSync(join(source, "docs", "a.txt"), "changed\n")],
+      // Two levels down, in a folder made after the watch began.
+      [
+        4,
+        () => {
+          mkdirSync(join(source, "docs", "new", "deeper"), { recursive: true });
+          writeFileSync(join(source, "docs", "new", "deeper", "c.txt"), "deep\n");
+        },
+      ],
+      [5, () => writeFileSync(join(source, "docs", "new", "deeper", "c.txt"), "deeper still\n")],
+    ] as const) {
+      const before = st.lastRun!;
+      write();
+      await expect.poll(snapshots, { timeout: 20_000 }).toBe(n);
+      await settled(page);
+      st = await call(page, "backupStatus");
+      expect(st.lastOutcome).toBe("done");
+      expect(st.lastRun).toBeGreaterThan(before);
+    }
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {
