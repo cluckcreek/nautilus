@@ -57,7 +57,12 @@ function checkValues(x: unknown, depth: number): void {
     if (hasLoneSurrogate(x)) throw new FormatError("CBOR text is not valid Unicode");
     return;
   }
-  if (x === null || typeof x === "boolean" || x instanceof Uint8Array) return;
+  if (x === null || typeof x === "boolean") return;
+  if (x instanceof Uint8Array) {
+    // A map whose "__proto__" key held bytes also passes instanceof: only a real view is bytes.
+    if (!ArrayBuffer.isView(x)) throw new FormatError(`CBOR map key ${RESERVED_KEY} is reserved`);
+    return;
+  }
   if (typeof x !== "object") throw new FormatError(`CBOR can't hold a ${typeof x}`);
   if (depth > MAX_CBOR_DEPTH)
     throw new FormatError(`CBOR nests deeper than ${MAX_CBOR_DEPTH} levels`);

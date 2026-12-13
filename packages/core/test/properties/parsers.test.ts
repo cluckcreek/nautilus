@@ -219,6 +219,10 @@ describe("CBOR properties", () => {
       expect(() => cborDecode(bytes)).toThrow(FormatError);
       expect(cbor(bytes)).toBe(false);
     }
+    // A byte string there makes the decoded map look like bytes (found by the fuzzer).
+    const bytes = Buffer.from("a2617601695f5f70726f746f5f5f420102", "hex");
+    expect(() => cborDecode(bytes)).toThrow(FormatError);
+    expect(cbor(bytes)).toBe(false);
   });
 
   it("deep nesting is rejected with a typed error, not a stack overflow", () => {
