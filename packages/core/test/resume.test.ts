@@ -150,6 +150,20 @@ describe("RetryingStore", () => {
     ).rejects.toThrow(ConflictError);
   });
 
+  it("tries a creation again when an earlier try is still in progress (409, nothing there yet)", async () => {
+    const store = new MemoryStore();
+    let n = 0;
+    const s = intercept(store, (op) => {
+      if (op !== "putIfAbsent") return;
+      n++;
+      if (n === 1) throw new TransientError("timeout");
+      if (n === 2) throw new ConflictError("ConditionalRequestConflict");
+    });
+    await new RetryingStore(s, noSleep).putIfAbsent("k", Buffer.from("v"));
+    expect((await store.get("k")).body.toString()).toBe("v");
+    expect(n).toBe(3);
+  });
+
   it("resumes a listing that fails part way, without repeating or skipping keys", async () => {
     const store = new MemoryStore();
     const keys = Array.from({ length: 2500 }, (_, i) => `x/${String(i).padStart(5, "0")}`);
@@ -198,6 +212,13 @@ describe("S3Store errors", () => {
       { name: "TooManyRequests", $metadata: { httpStatusCode: 429, attempts: 1 } },
     ])
       await expect(failing(e).head("k"), e.name).rejects.toThrow(TransientError);
+  });
+  it("are not transient when no request was sent (credentials)", async () => {
+    const err = await failing({ name: "CredentialsProviderError" })
+      .head("k")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NautilusError);
+    expect(err).not.toBeInstanceOf(TransientError);
   });
   it("are not transient for a refusal", async () => {
     const err = await failing({
@@ -331,6 +352,18 @@ describe("resumable runs (M1-10)", () => {
     writeFileSync(join(t.spoolDir, "notes.txt"), "not ours to delete");
     const r = await t.run();
     expect(readdirSync(t.spoolDir)).toEqual(["notes.txt"]);
+    expect(await t.restored(r.snapshot)).toEqual(t.source());
+  });
+
+  it("runs one at a time per spool folder, taking over from a process that ended", async () => {
+    const t = await setup();
+    // A run in progress elsewhere (this process stands in for it).
+    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), String(process.pid));
+    await expect(t.run()).rejects.toThrow(/another backup run/);
+    // Left by a process that has ended: taken over.
+    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), "999999999");
+    const r = await t.run();
+    expect(readdirSync(t.spoolDir)).toEqual([]);
     expect(await t.restored(r.snapshot)).toEqual(t.source());
   });
 

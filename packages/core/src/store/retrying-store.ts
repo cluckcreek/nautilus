@@ -123,6 +123,8 @@ export class RetryingStore implements ObjectStore {
         // An earlier try may have landed: ours if the bytes are.
         const there = await this.#store.head(key);
         if (there && there.checksumSha256 === sha256Base64(body)) return { etag: there.etag };
+        // Nothing there yet: an earlier try still in progress (S3's 409); ask again.
+        if (!there) throw new TransientError(`${key}: an earlier write is still in progress`);
         throw e;
       }
     });
@@ -142,10 +144,9 @@ export class RetryingStore implements ObjectStore {
     let after = opts?.startAfter;
     for (let failures = 0; ;) {
       try {
-        for await (const i of this.#store.list(
-          prefix,
-          after !== undefined ? { startAfter: after } : {},
-        )) {
+        const from: ListOptions = { ...opts };
+        if (after !== undefined) from.startAfter = after;
+        for await (const i of this.#store.list(prefix, from)) {
           if (failures) {
             failures = 0;
             this.#o.onRecovered?.();

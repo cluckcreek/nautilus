@@ -653,9 +653,16 @@ export class StateDb {
     });
   }
 
-  /** Forgets a pack that will never be uploaded or indexed (its spool file is gone or bad). */
+  /**
+   * Forgets a pack that will never be uploaded or indexed (its spool file is gone or bad, or it was
+   * pruned). A later pack of its run may hold tree pages naming its chunks, so, as in
+   * `forgetPacks`, every folder's stored tree is forgotten too.
+   */
   dropPack(name: Uint8Array): void {
-    this.#stmt("DELETE FROM packs WHERE name = ?").run(name);
+    this.transaction(() => {
+      this.#stmt("DELETE FROM packs WHERE name = ?").run(name);
+      this.#stmt("UPDATE files SET tree = NULL WHERE tree IS NOT NULL").run();
+    });
   }
 
   getPack(name: Uint8Array): PackRecord | null {

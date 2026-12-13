@@ -151,6 +151,38 @@ describe("StateDb", () => {
     expect(db.lastSnapshot(id(9, 16))).toBeNull();
   });
 
+  it("keeps an uploaded pack's chunks until it's indexed, and forgets trees when a pack is dropped", () => {
+    const { db } = openAt(tmp());
+    const run = db.startRun();
+    db.addSpooledPack({ name: id(1), runId: run, spoolPath: "/spool/1", size: 1000 });
+    db.addSpooledPack({ name: id(2), runId: run, spoolPath: "/spool/2", size: 2000 });
+    db.packUploaded(id(1), [loc(10, 0), loc(11, 500)]);
+    expect(db.unindexedPacks()).toEqual([{ name: id(1), chunks: [loc(10, 0), loc(11, 500)] }]);
+    expect(db.spooledPacks().map((p) => p.name)).toEqual([id(2)]);
+    db.packsIndexed([id(1)]);
+    expect(db.unindexedPacks()).toEqual([]);
+    expect(db.getPack(id(1))).toBeNull();
+    // A later pack's pages may name a dropped pack's chunks: no folder's tree is trusted after.
+    const r = db.addRoot(Buffer.from("/r"));
+    const folder = {
+      rootId: r.id,
+      path: Buffer.from("d"),
+      fileId: id(1, 16),
+      kind: "dir" as const,
+      size: 0,
+      mode: 0o755,
+      mtimeNs: 1n,
+      ctimeNs: 1n,
+      inode: "1",
+      chunks: null,
+      tree: [id(4)],
+    };
+    db.putFile(folder);
+    db.dropPack(id(2));
+    expect(db.spooledPacks()).toEqual([]);
+    expect(db.getFile(r.id, folder.path)?.tree).toBeNull();
+  });
+
   it("rolls back a failed transaction, including nested ones", () => {
     const { db } = openAt(tmp());
     expect(() =>

@@ -324,6 +324,10 @@ export class HeldLock {
       throw e;
     }
     if (!oldThere) await drop(`lock ${old} vanished during a refresh`);
+    // A write that waited out a long outage lands after the old lock expired: there was no lock
+    // meanwhile, and a prune may have run. Lost, not renewed.
+    if (this.#lock.expires - now() < LOCK_VERIFY_MARGIN_MS)
+      await drop("the lock expired while it was being refreshed");
     this.#key = next.key;
     this.#lock = next.lock;
     this.#stale.push(old);

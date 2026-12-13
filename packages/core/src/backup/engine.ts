@@ -28,7 +28,7 @@
  * Memory: one folder listing per level of the tree being walked, the chunks of one file in flight,
  * and `uploads` packs being uploaded. Large files stream through the chunker.
  */
-import { readdir, rm } from "node:fs/promises";
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Chunker } from "../chunk/chunker.js";
 import { chunkId } from "../crypto/hash.js";
@@ -41,6 +41,7 @@ import type { ChunkType } from "../format/pack.js";
 import { encodeSnapshot, type SnapshotRoot } from "../format/snapshot.js";
 import {
   acquireLock,
+  LOCK_REFRESH_MS,
   LockLostError,
   type AcquireOptions,
   type HeldLock,
@@ -251,8 +252,11 @@ export async function runBackup(
   const now = o.now ?? Date.now;
   const keys = vault.keys;
   const progress: BackupProgress = { phase: "starting", files: 0, bytes: 0, newBytes: 0, packs: 0 };
-  /** The phase a pause interrupted. */
+  /** The phase a pause interrupted, and when it began. */
   let pausedFrom: BackupPhase | null = null;
+  let pausedSince = 0;
+  /** Set by a wake from sleep (or a long pause): check the lock and vault.json before writing. */
+  let woke = false;
   const emit = (phase: BackupPhase, root?: Uint8Array) => {
     if (pausedFrom && phase !== "paused") {
       // A new phase while paused (another request got through): no longer paused.
@@ -270,11 +274,14 @@ export async function runBackup(
           ...o.retry,
           ...(o.signal ? { signal: o.signal } : {}),
           onWait: ({ failures, error, waitMs }) => {
+            if (!pausedFrom) pausedSince = Date.now();
             pausedFrom ??= progress.phase;
             progress.retry = { failures, error: error.message, waitMs };
             emit("paused");
           },
           onRecovered: () => {
+            // Paused long enough for the lock to have lapsed: check it, as after a sleep.
+            if (pausedFrom && Date.now() - pausedSince >= LOCK_REFRESH_MS) woke = true;
             if (pausedFrom) emit(pausedFrom);
           },
         };
@@ -288,8 +295,6 @@ export async function runBackup(
     if (me.revoked !== undefined) throw new DeviceRevokedError("this device has been revoked");
     lastCheck = now();
   };
-  /** Set by a wake from sleep: check the lock (and vault.json) before the next write. */
-  let woke = false;
   const onWake = () => (woke = true);
   o.wake?.addEventListener("wake", onWake);
   /** Set once the run is under way: takes the lock again if it was lost, or throws. */
@@ -309,7 +314,13 @@ export async function runBackup(
   };
 
   emit("starting");
-  await checkVault();
+  const releaseSpool = await claimSpool(o.spoolDir);
+  try {
+    await checkVault();
+  } catch (e) {
+    await releaseSpool();
+    throw e;
+  }
   const lockOpts: LockOptions = {
     store,
     meta: keys.meta,
@@ -319,7 +330,13 @@ export async function runBackup(
     ...(o.lock?.sleep ? { sleep: o.lock.sleep } : {}),
     ...(o.lock?.random ? { random: o.lock.random } : {}),
   };
-  let lock: HeldLock = await acquireLock(lockOpts, "shared", "backup", o.lock);
+  let lock: HeldLock;
+  try {
+    lock = await acquireLock(lockOpts, "shared", "backup", o.lock);
+  } catch (e) {
+    await releaseSpool();
+    throw e;
+  }
   let runId: number | undefined;
   let writer: PackWriter | undefined;
   let uploader: Uploader | undefined;
@@ -458,8 +475,16 @@ export async function runBackup(
       await lock.release().catch(() => {});
       lock = await acquireLock(lockOpts, "shared", "backup", o.lock);
       lock.startRefreshing();
+      // Uploads may still be landing: what they finish meanwhile is checked again at the commit.
+      lostMidRun = true;
+      await stillThere([...present, ...runPacks]);
+      await lock.verifyHeld();
+    };
+    let lostMidRun = false;
+    /** Throws unless these packs, and this run's index files, are all in the vault. */
+    const stillThere = async (need: string[]) => {
       const packs = await listPackNames(store);
-      for (const p of [...present, ...runPacks])
+      for (const p of need)
         if (!packs.has(p))
           throw new NautilusError(
             `pack ${p} went missing while the lock was lost; nothing committed`,
@@ -467,7 +492,6 @@ export async function runBackup(
       for (const n of indexNames)
         if (!(await store.head(indexKey(n))))
           throw new NautilusError(`index file ${n} went missing while the lock was lost`);
-      await lock.verifyHeld();
     };
 
     const snapshotRoots: SnapshotRoot[] = [];
@@ -616,6 +640,8 @@ export async function runBackup(
     emit("committing");
     o.signal?.throwIfAborted();
     await regain();
+    // The lock was lost during the run, while uploads went on: every pack must be there now.
+    if (lostMidRun) await stillThere([...present, ...runPacks]);
     await checkVault();
 
     const parent = state.lastSnapshot(o.device);
@@ -661,6 +687,38 @@ export async function runBackup(
     o.wake?.removeEventListener("wake", onWake);
     chunker?.dispose();
     await lock.release().catch(() => {});
+    await releaseSpool();
+  }
+}
+
+/**
+ * One run at a time per spool folder: the next run resumes what's in it, so two at once would
+ * take each other's packs. A file names the process holding it; one left by a process that has
+ * ended is taken over.
+ */
+async function claimSpool(dir: string): Promise<() => Promise<void>> {
+  const path = join(dir, "nautilus-run.lock");
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      await writeFile(path, String(process.pid), { flag: "wx" });
+      return () => rm(path, { force: true }).catch(() => {});
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const pid = Number(await readFile(path, "utf8").catch(() => ""));
+    if (pid > 0 && (pid === process.pid || alive(pid)))
+      throw new NautilusError(`another backup run (process ${pid}) is using ${dir}`);
+    await rm(path, { force: true });
+  }
+  throw new NautilusError(`couldn't claim ${dir} for this run`);
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 

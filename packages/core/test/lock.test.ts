@@ -49,6 +49,22 @@ afterEach(() => {
 });
 
 describe("locks (spec §11.4)", () => {
+  it("is lost, not renewed, when a refresh's write lands after the lock expired", async () => {
+    // The write waits out a network outage longer than the lock lasts (a retrying store).
+    const store = new MemoryStore();
+    const clock = { t: 0 };
+    const held = await acquireLock(device(store, clock).o, "shared", "backup");
+    const put = store.putIfAbsent.bind(store);
+    store.putIfAbsent = async (k, b, o) => {
+      clock.t += LOCK_TTL_MS + 1;
+      return put(k, b, o);
+    };
+    await expect(held.refresh()).rejects.toThrow(/expired while it was being refreshed/);
+    expect(held.lost).toBe(true);
+    store.putIfAbsent = put;
+    await held.release().catch(() => {});
+  });
+
   it("lets backups share, and keeps prune out while one runs", async () => {
     const store = new MemoryStore();
     const clock = { t: 1_000_000 };
