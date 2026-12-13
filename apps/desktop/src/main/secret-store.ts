@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { safeStorage } from "electron";
 import type { SecretName, SecretStore } from "@nautilus/core";
@@ -32,6 +32,16 @@ export class SafeStorageSecretStore implements SecretStore {
 
   #path(name: SecretName) {
     return join(this.dir, `${name}.bin`);
+  }
+
+  /** Whether the secret is stored, without decrypting it. */
+  async has(name: SecretName): Promise<boolean> {
+    try {
+      await access(this.#path(name));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async get(name: SecretName): Promise<Uint8Array | null> {

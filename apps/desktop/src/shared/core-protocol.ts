@@ -45,6 +45,10 @@ export interface CoreCalls {
   confirmRecovery: [words: string];
   unlockWithPassphrase: [passphrase: string, device: DeviceInfo, known: Known];
   unlockWithRecoveryWords: [words: string, device: DeviceInfo, known: Known];
+  /** `saved`: what exportVaultKey gave, the vault ID (16 bytes) then its key (32). */
+  unlockWithVaultKey: [saved: Uint8Array, device: DeviceInfo, known: Known];
+  /** The open vault's ID and key, for "Back up without asking" only. */
+  exportVaultKey: [];
   newRecoveryKey: [];
   confirmNewRecoveryKey: [words: string];
   cancelNewRecoveryKey: [];
@@ -104,6 +108,8 @@ export interface CoreResults {
   confirmRecovery: void;
   unlockWithPassphrase: void;
   unlockWithRecoveryWords: void;
+  unlockWithVaultKey: void;
+  exportVaultKey: Uint8Array;
   newRecoveryKey: { recoveryWords: string };
   confirmNewRecoveryKey: void;
   cancelNewRecoveryKey: CancelOutcome;

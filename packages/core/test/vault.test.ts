@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ARGON2_TEST_PARAMS,
+  AuthError,
   ConflictError,
   createVault,
   EnvelopeType,
@@ -15,6 +16,7 @@ import {
   sealEnvelope,
   slotHash,
   VAULT_JSON_KEY,
+  VaultKeyError,
   wordsToRecoveryKey,
   type DocumentId,
   type ByteRange,
@@ -126,6 +128,53 @@ describe("unlocking", () => {
       .join(" ");
     expect(await errorName(() => locked.unlockWithRecoveryWords(typo))).toBe("FormatError");
     expect(await errorName(() => locked.unlockWithRecoveryWords(otherWords))).toBe("AuthError");
+  });
+
+  it("opens with the vault key itself, kept for unattended backups, and only this vault's", async () => {
+    const { store, vault } = await newVault();
+    const key = vault.exportVaultKey();
+    expect(key).toHaveLength(32);
+    const v = await (await openVault(store)).unlockWithVaultKey(key);
+    expect(v.keys.meta.bytes.equals(vault.keys.meta.bytes)).toBe(true);
+    expect(v.recoveryConfirmed).toBe(vault.recoveryConfirmed);
+    // The copy is the caller's: locking either vault leaves it be.
+    v.lock();
+    expect(key.equals(vault.exportVaultKey())).toBe(true);
+    const { vault: other } = await newVault();
+    const locked = await openVault(store);
+    // VaultKeyError, an AuthError that says the key is wrong, not that vault.json is.
+    const wrong = await locked.unlockWithVaultKey(other.exportVaultKey()).catch((e: unknown) => e);
+    expect(wrong).toBeInstanceOf(VaultKeyError);
+    expect(wrong).toBeInstanceOf(AuthError);
+    expect(await errorName(() => locked.unlockWithVaultKey(key.subarray(0, 31)))).toBe(
+      "VaultKeyError",
+    );
+    vault.lock();
+    expect(await errorName(async () => vault.exportVaultKey())).toBe("AuthError");
+  });
+
+  it("says vault.json is at fault, not the key, when its slots were edited", async () => {
+    const { store, vault } = await newVault();
+    const key = vault.exportVaultKey();
+    const mem = store as MemoryStore;
+    const doc = readJson(mem);
+    doc.keySlots.reverse();
+    mem.tamper(VAULT_JSON_KEY, Buffer.from(JSON.stringify(doc)));
+    const e = await (await openVault(store)).unlockWithVaultKey(key).catch((x: unknown) => x);
+    expect((e as Error).name).toBe("AuthError");
+  });
+
+  it("checks the anchor when opening with the vault key, as with the passphrase", async () => {
+    const { store, vault } = await newVault();
+    const mem = store as MemoryStore;
+    const old = mem.peek(VAULT_JSON_KEY)!;
+    const key = vault.exportVaultKey();
+    await vault.changePassphrase("new", { kdf });
+    const { anchor } = vault;
+    mem.tamper(VAULT_JSON_KEY, old);
+    expect(
+      await errorName(async () => (await openVault(store, { anchor })).unlockWithVaultKey(key)),
+    ).toBe("RollbackError");
   });
 
   it("rejects out-of-bounds Argon2id parameters before deriving", async () => {

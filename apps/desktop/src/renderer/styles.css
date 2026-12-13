@@ -395,3 +395,11 @@ select {
 .snapshots button {
   padding: 4px 10px;
 }
+
+.unattended {
+  margin: 0 0 20px;
+}
+
+.unattended p {
+  margin: 0 0 8px;
+}

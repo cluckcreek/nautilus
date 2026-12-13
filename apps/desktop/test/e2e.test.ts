@@ -6,6 +6,7 @@
  */
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -439,6 +440,80 @@ describe.runIf(enabled)("desktop app", () => {
     await folders.getByRole("button", { name: "Remove" }).click();
     await folders.getByRole("button", { name: "Stop backing it up" }).click();
     await expect.poll(() => folders.textContent()).toContain("No folders yet");
+  });
+
+  it("backs up without asking only if told to: the vault then opens by itself", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    let { app, page } = await launch(userData);
+    await connect(page, await newBucket());
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    const kept = join(userData, "secrets", "unattended-vk.bin");
+    expect(existsSync(kept)).toBe(false);
+
+    // Off by default: the warning comes first, and cancelling it changes nothing.
+    await page.getByRole("button", { name: "Back up without asking…" }).click();
+    await expect
+      .poll(() => page.getByRole("alert").first().textContent())
+      .toContain("Anyone who can use your account on this computer can then read all your backups");
+    await shot(page, "9-unattended-warning");
+    await page.getByRole("button", { name: "Cancel" }).click();
+    expect(existsSync(kept)).toBe(false);
+    await page.getByRole("button", { name: "Back up without asking…" }).click();
+    await page.getByRole("button", { name: "Keep the key on this computer" }).click();
+    await expect
+      .poll(() => page.getByRole("button", { name: "Stop backing up without asking" }).count())
+      .toBe(1);
+    expect(existsSync(kept)).toBe(true);
+    // Encrypted by the keychain: the key isn't in the file as it is.
+    expect(readFileSync(kept).length).toBeGreaterThan(48);
+
+    // A relaunch opens the vault without the passphrase.
+    await close(app);
+    ({ app, page } = await launch(userData));
+    await unlocked(page);
+    // The screen locking locks the vault, and unlocking it opens the vault again...
+    const power = (ev: "lock-screen" | "unlock-screen") =>
+      app.evaluate(({ powerMonitor }, ev) => void powerMonitor.emit(ev), ev);
+    await power("lock-screen");
+    await page.reload(); // the page asks for the state only when it loads
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await power("unlock-screen");
+    await page.reload();
+    await unlocked(page);
+    // ...but when the user locks it, it stays locked until they unlock it.
+    await page.getByRole("button", { name: "Lock" }).click();
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await power("unlock-screen");
+    await new Promise((r) => setTimeout(r, 1000));
+    await page.reload();
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+
+    // Off erases the key: the next launch asks for the passphrase again.
+    await page.getByRole("button", { name: "Stop backing up without asking" }).click();
+    await expect
+      .poll(() => page.getByRole("button", { name: "Back up without asking…" }).count())
+      .toBe(1);
+    expect(existsSync(kept)).toBe(false);
+    await close(app);
+    ({ app, page } = await launch(userData));
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+
+    // A kept key the keychain can't decrypt is erased, and the app carries on.
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+    await page.getByRole("button", { name: "Back up without asking…" }).click();
+    await page.getByRole("button", { name: "Keep the key on this computer" }).click();
+    await expect.poll(() => existsSync(kept)).toBe(true);
+    await close(app);
+    writeFileSync(kept, randomBytes(80));
+    ({ app, page } = await launch(userData));
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    await expect.poll(() => existsSync(kept)).toBe(false);
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {

@@ -9,6 +9,7 @@ import {
   calibrateArgon2,
   createVault,
   openVault,
+  VaultKeyError,
   randomBytes,
   compileExclude,
   DEFAULT_EXCLUDES,
@@ -507,6 +508,31 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
     await unlocked(await unlockWith(known, (l) => l.unlockWithRecoveryWords(words)), device);
   },
 
+  async unlockWithVaultKey(saved, device, known) {
+    const b = Buffer.from(saved.buffer, saved.byteOffset, saved.byteLength);
+    try {
+      if (b.length !== 48) throw new VaultKeyError("the saved vault key is damaged");
+      const id = b.subarray(0, 16);
+      const v = await unlockWith(known, (l) => {
+        if (!l.vaultId.equals(id)) throw new VaultKeyError("the saved key is for another vault");
+        return l.unlockWithVaultKey(b.subarray(16));
+      });
+      await unlocked(v, device);
+    } finally {
+      b.fill(0);
+    }
+  },
+
+  async exportVaultKey() {
+    const v = needVault();
+    const key = v.exportVaultKey();
+    try {
+      return Buffer.concat([v.vaultId, key]);
+    } finally {
+      key.fill(0);
+    }
+  },
+
   async newRecoveryKey() {
     pending?.discard();
     pending = needVault().newRecoveryKey();
@@ -614,4 +640,6 @@ port.on("message", async ({ data }: { data: CoreRequest }) => {
     reply.bucket = bucket;
   }
   port.postMessage(reply);
+  // postMessage copied it: the vault key leaves no copy here.
+  if (data.method === "exportVaultKey" && reply.ok) (reply.value as Buffer).fill(0);
 });

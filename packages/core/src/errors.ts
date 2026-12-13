@@ -15,6 +15,12 @@ export class FormatError extends NautilusError {}
 /** Authentication failed: wrong key, tampered bytes, or an object read under the wrong name. */
 export class AuthError extends NautilusError {}
 
+/**
+ * A saved vault key ("Back up without asking") that isn't this vault's: the body doesn't open
+ * with it. Unlike other AuthErrors, it says nothing about vault.json, only about the key.
+ */
+export class VaultKeyError extends AuthError {}
+
 /** A version, type, algorithm or required feature this implementation doesn't support. */
 export class UnsupportedError extends NautilusError {}
 
