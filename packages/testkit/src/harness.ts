@@ -1,4 +1,5 @@
 import { fork } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MemoryStore } from "@nautilus/core";
@@ -180,28 +181,48 @@ async function executeIn(
   return result;
 }
 
+/**
+ * Marks client `client` as finished, however it ended, for scenarios whose clients wait on each
+ * other through files in `ctx.dir`: a killed process can't say so itself.
+ */
+function markGone(ctx: Ctx, client: number): void {
+  if (typeof ctx.dir === "string")
+    try {
+      writeFileSync(join(ctx.dir, `mark-client${client}-gone`), "");
+    } catch {
+      // the folder is gone: nobody is waiting
+    }
+}
+
 async function runInProcess(s: Scenario, ctx: Ctx, injector: FaultInjector): Promise<Outcome[]> {
   return Promise.all(
     Array.from({ length: s.clients }, async (_, client): Promise<Outcome> => {
       const reports: Ctx[] = [];
       try {
-        await s.run({
-          store: injector.storeFor(client),
-          ctx,
-          client,
-          report: (d) => reports.push(d),
-        });
-        return { client, status: "ok", reports };
-      } catch (e) {
-        if (e instanceof CrashError || injector.isDead(client))
-          return { client, status: "crashed", reports };
-        const err = e as Error;
-        return {
-          client,
-          status: "error",
-          error: { name: err.name, message: err.message },
-          reports,
-        };
+        return await runOne();
+      } finally {
+        markGone(ctx, client);
+      }
+      async function runOne(): Promise<Outcome> {
+        try {
+          await s.run({
+            store: injector.storeFor(client),
+            ctx,
+            client,
+            report: (d) => reports.push(d),
+          });
+          return { client, status: "ok", reports };
+        } catch (e) {
+          if (e instanceof CrashError || injector.isDead(client))
+            return { client, status: "crashed", reports };
+          const err = e as Error;
+          return {
+            client,
+            status: "error",
+            error: { name: err.name, message: err.message },
+            reports,
+          };
+        }
       }
     }),
   );
@@ -245,6 +266,7 @@ function runProcesses(s: Scenario, ctx: Ctx, injector: FaultInjector): Promise<O
           });
           child.on("exit", (code, signal) => {
             clearTimeout(timer);
+            markGone(ctx, client);
             if (done) resolve(done);
             else if (signal === "SIGKILL" && injector.isDead(client))
               resolve({ client, status: "crashed", reports });

@@ -433,7 +433,10 @@ async function committedBackup(
 
 // ---- scenarios ----
 
-/** Coordination between clients, through files: the store's operations are the ones under test. */
+/**
+ * Coordination between clients, through files: the store's operations are the ones under test.
+ * The harness marks `client<n>-gone` when a client ends, however it ended.
+ */
 const mark = (ctx: Ctx, name: string) => writeFileSync(join(ctx.dir as string, `mark-${name}`), "");
 const marked = (ctx: Ctx, name: string) => existsSync(join(ctx.dir as string, `mark-${name}`));
 /** Waits up to `ms` for any of `names`; true if one appeared. */
@@ -498,29 +501,25 @@ export const backupScenarios: Record<string, Scenario> = {
         // Its clock jumps 45 minutes at the pause: the lock (30 minutes) has expired, by its own
         // clock and, with clock slack (10 minutes), by everyone else's.
         let shift = 0;
-        try {
-          await committedBackup(store, ctx, 0, "c0:run", report, {
-            now: () => Date.now() + shift,
-            test: {
-              hook: async (step) => {
-                if (step !== "uploaded") return;
-                shift = 45 * MINUTE;
-                mark(ctx, "paused");
-                // Asleep until the prune is done (or failed), or long enough for it to have been.
-                await waitFor(ctx, ["pruned", "pruner-gone"], 10_000);
-              },
+        await committedBackup(store, ctx, 0, "c0:run", report, {
+          now: () => Date.now() + shift,
+          test: {
+            hook: async (step) => {
+              if (step !== "uploaded") return;
+              shift = 45 * MINUTE;
+              mark(ctx, "paused");
+              // Asleep until the prune is done (or failed), or long enough for it to have been.
+              await waitFor(ctx, ["pruned", "client1-gone"], 10_000);
             },
-          });
-        } finally {
-          mark(ctx, "backup-gone"); // in-process; a killed process writes nothing
-        }
+          },
+        });
         return;
       }
       // The prune runs on a device whose clock agrees with the sleeper's after the pause.
-      try {
+      {
         const v = await (await openVault(store)).unlockWithPassphrase(PASS);
         try {
-          await waitFor(ctx, ["paused", "backup-gone"], 5_000);
+          await waitFor(ctx, ["paused", "client0-gone"], 5_000);
           if (!marked(ctx, "paused")) return;
           const deleted = await prune(store, v, DEVICES[1]!, () => Date.now() + 45 * MINUTE);
           report({ pruned: deleted ?? -1 });
@@ -528,8 +527,6 @@ export const backupScenarios: Record<string, Scenario> = {
         } finally {
           v.lock();
         }
-      } finally {
-        mark(ctx, "pruner-gone");
       }
     },
     check: (c) => checkBackups(c, [0]),
@@ -569,8 +566,9 @@ export const backupScenarios: Record<string, Scenario> = {
     teardown,
     async run({ store, ctx, client, report }) {
       if (client === 0) {
-        await waitFor(ctx, ["locked", "pruner-gone"], 10_000);
-        // While the prune holds its lock: kept out (unless the prune already stopped).
+        await waitFor(ctx, ["locked", "client1-gone"], 10_000);
+        // While the prune holds its lock: kept out. If the prune already stopped (it crashed), this
+        // run may commit too; the check covers that snapshot like any other.
         try {
           await committedBackup(store, ctx, 0, "c0:first", report, {
             lock: { attempts: 2, backoffMs: 1, maxBackoffMs: 1 },
@@ -582,11 +580,11 @@ export const backupScenarios: Record<string, Scenario> = {
           mark(ctx, "tried");
         }
         // Once the prune is done, against a bucket without the packs the state database knows.
-        await waitFor(ctx, ["pruned", "pruner-gone"], 10_000);
+        await waitFor(ctx, ["pruned", "client1-gone"], 10_000);
         await committedBackup(store, ctx, 0, "c0:run", report);
         return;
       }
-      try {
+      {
         const v = await (await openVault(store)).unlockWithPassphrase(PASS);
         try {
           const deleted = await prune(store, v, DEVICES[1]!, Date.now, async () => {
@@ -599,8 +597,6 @@ export const backupScenarios: Record<string, Scenario> = {
         } finally {
           v.lock();
         }
-      } finally {
-        mark(ctx, "pruner-gone");
       }
     },
     check: (c) => checkBackups(c, [0]),
