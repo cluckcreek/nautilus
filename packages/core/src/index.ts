@@ -186,3 +186,4 @@ export {
 } from "./secrets/secret-store.js";
 
 export * from "./pack/index.js";
+export * from "./scan/index.js";
