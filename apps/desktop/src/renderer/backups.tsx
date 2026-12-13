@@ -143,9 +143,7 @@ export function Backups({ onFinished }: { onFinished: () => void }) {
               <ul className="flagged">
                 {r.issues.map((i, k) => (
                   <li key={k}>
-                    <span className="mono">
-                      {i.root}/{i.path}
-                    </span>
+                    <span className="mono">{i.path}</span> in <span className="mono">{i.root}</span>
                     : {i.message}
                   </li>
                 ))}
@@ -214,6 +212,10 @@ export function Backups({ onFinished }: { onFinished: () => void }) {
 // ---- folders and excludes ----
 
 const lines = (text: string) => text.split(/\r?\n/);
+/** The patterns as the core process keeps them: trimmed, without blank lines. */
+const kept = (p: readonly string[]) => [...new Set(p.map((s) => s.trim()).filter((s) => s !== ""))];
+/** Patterns that do something: not # comments. */
+const rulesIn = (p: readonly string[]) => kept(p).filter((s) => !s.startsWith("#")).length;
 
 function Excludes({
   label,
@@ -227,7 +229,7 @@ function Excludes({
   busy: boolean;
 }) {
   const [text, setText] = useState(patterns.join("\n"));
-  const changed = text.trim() !== patterns.join("\n").trim();
+  const changed = kept(lines(text)).join("\n") !== kept(patterns).join("\n");
   return (
     <div className="excludes">
       <label>
@@ -271,7 +273,7 @@ export function Folders() {
               <div className="row">
                 <span className="mono grow">{r.path}</span>
                 <button className="link" onClick={() => setEditing(editing === r.id ? null : r.id)}>
-                  {r.excludes.length ? `Excludes (${r.excludes.length})` : "Excludes"}
+                  {rulesIn(r.excludes) ? `Excludes (${rulesIn(r.excludes)})` : "Excludes"}
                 </button>
                 {removing === r.id ? (
                   <>
@@ -343,6 +345,7 @@ const RESTORE_OUTCOMES: Record<RestoreResult["outcome"], string> = {
   done: "Restored",
   cancelled: "Restore cancelled",
   locked: "The vault locked, which stopped the restore",
+  failed: "The restore stopped partway",
 };
 
 export function Restore({ refresh }: { refresh: number }) {
@@ -392,10 +395,19 @@ export function Restore({ refresh }: { refresh: number }) {
         <div className="result" data-testid="restore-result">
           <p className={result.outcome === "done" && result.failedCount === 0 ? "ok" : ""}>
             {RESTORE_OUTCOMES[result.outcome]}: {count(result.files, "file")}, {size(result.bytes)},
-            into <span className="mono">{result.into}</span>.
+            into <span className="mono">{result.into}</span>.{result.error && ` ${result.error}.`}
             {result.renamed > 0 &&
               ` ${count(result.renamed, "entry", "entries")} got another name, as something was already there.`}
           </p>
+          {result.skipped > 0 && (
+            <p className="muted">{count(result.skipped, "symlink")} left out.</p>
+          )}
+          {result.unreadable > 0 && (
+            <p className="muted">
+              {count(result.unreadable, "index file or pack", "index files or packs")} couldn't be
+              read; the restore looked for their data elsewhere.
+            </p>
+          )}
           {result.failedCount > 0 && (
             <details open>
               <summary className="error">

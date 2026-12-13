@@ -384,12 +384,17 @@ describe.runIf(enabled)("desktop app", () => {
           filePaths: [picks.shift()!],
         })) as unknown as typeof dialog.showOpenDialog;
       },
-      [source, target],
+      [source, join(source, "docs"), target],
     );
 
     const folders = page.getByRole("region", { name: "Folders" });
     await folders.getByRole("button", { name: "Add a folder…" }).click();
     await expect.poll(() => folders.locator(".roots").textContent()).toContain(source);
+    // A folder inside one already backed up is refused.
+    await folders.getByRole("button", { name: "Add a folder…" }).click();
+    await expect
+      .poll(() => folders.getByRole("alert").textContent())
+      .toContain("already backed up, as part of");
     await folders.getByRole("button", { name: "Excludes", exact: true }).click();
     await folders.getByLabel(`Leave out of ${source}`).fill("*.log");
     await folders.getByRole("button", { name: "Save excludes" }).click();
@@ -448,6 +453,18 @@ describe.runIf(enabled)("desktop app", () => {
     await unlocked(page);
     await expect.poll(() => page.locator(".banner").textContent()).toContain("never confirmed");
     await shot(page, "6-unconfirmed");
+    // No backup runs until the recovery key is confirmed (spec §7.2): it waits.
+    const status = async (m: "backupNow" | "backupStatus") => {
+      const r = await page.evaluate(
+        (m) => (window as unknown as { nautilus: NautilusApi }).nautilus[m](),
+        m,
+      );
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value;
+    };
+    await status("backupNow");
+    await expect.poll(async () => (await status("backupStatus")).waitingForUnlock).not.toBeNull();
+    expect((await status("backupStatus")).lastRun).toBeNull();
     await page.getByRole("button", { name: "Make a new recovery key" }).click();
     const fresh = (await page.getByTestId("recovery-words").locator("li").allTextContents()).join(
       " ",
@@ -456,6 +473,10 @@ describe.runIf(enabled)("desktop app", () => {
     await unlocked(page);
     expect(await page.locator(".banner").count()).toBe(0);
     expect(await page.locator(".facts").textContent()).toContain("Confirmed");
+    // Confirming the key lets the waiting run go (there are no folders yet).
+    await expect
+      .poll(async () => (await status("backupStatus")).lastOutcome, { timeout: 15_000 })
+      .toBe("nothing");
   });
 
   it("warns when an old vault.json is put back, and unlocks it only if the user says so", async () => {

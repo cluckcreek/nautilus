@@ -487,6 +487,9 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   listSnapshots: () => core.call("listSnapshots"),
 
   async restoreSnapshot(name) {
+    // One at a time, so one folder dialog at a time too.
+    if ((await core.call("restoreStatus")).running)
+      throw new Error("A restore is already running.");
     const into = await pickFolder("Choose a folder to restore into", "Restore here");
     return into === null ? null : core.call("restore", name, into);
   },

@@ -173,7 +173,9 @@ export interface SnapshotsInfo {
 
 /** What a restore did. */
 export interface RestoreResult {
-  outcome: "done" | "cancelled" | "locked";
+  outcome: "done" | "cancelled" | "locked" | "failed";
+  /** Why it stopped, when it failed partway. */
+  error?: string;
   /** The folder restored into, for display. */
   into: string;
   files: number;
@@ -183,6 +185,10 @@ export interface RestoreResult {
   /** Entries not restored, or not completely: the first 100. */
   failed: { path: string; error: string }[];
   failedCount: number;
+  /** Symlinks left out. */
+  skipped: number;
+  /** Index files or packs that couldn't be read: their chunks were looked for elsewhere. */
+  unreadable: number;
 }
 
 export interface RestoreStatus {

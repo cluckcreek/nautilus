@@ -282,6 +282,15 @@ async function addRoot(path: string): Promise<RootsInfo> {
   // Nautilus's own folder (state, spool, settings) is never backed up.
   if (stateDir && within(dirname(stateDir), full))
     throw new Error("That folder is where Nautilus keeps its own data. Choose another one.");
+  // Files in both would be read twice each run, and stored under both.
+  for (const r of db.listRoots()) {
+    const other = printable(r.path);
+    if (other === full) return rootsInfo(db);
+    if (within(other, full))
+      throw new Error(`That folder is already backed up, as part of ${other}.`);
+    if (within(full, other))
+      throw new Error(`That folder holds ${other}, which is already backed up. Remove that first.`);
+  }
   db.addRoot(Buffer.from(full));
   watchRoots();
   return rootsInfo(db);
@@ -292,15 +301,19 @@ function restoreResult(
   outcome: RestoreResult["outcome"],
   into: string,
   r: RestoreReport | undefined,
+  error?: string,
 ): RestoreResult {
   return {
     outcome,
+    ...(error !== undefined ? { error } : {}),
     into,
     files: r?.files ?? 0,
     bytes: r?.bytes ?? 0,
     renamed: r?.renamed.length ?? 0,
     failed: (r?.failed ?? []).slice(0, LISTED),
     failedCount: r?.failed.length ?? 0,
+    skipped: r?.skipped.length ?? 0,
+    unreadable: (r?.unreadableIndexes.length ?? 0) + (r?.unreadablePacks.length ?? 0),
   };
 }
 
@@ -323,12 +336,11 @@ async function restore(snapshot: string, into: string): Promise<RestoreResult> {
     });
     return restoreResult("done", into, r);
   } catch (e) {
+    const report = (e as { report?: RestoreReport } | null)?.report;
     if (run.abort.signal.aborted)
-      return restoreResult(
-        vault !== v || v.locked ? "locked" : "cancelled",
-        into,
-        (e as { report?: RestoreReport }).report,
-      );
+      return restoreResult(vault !== v || v.locked ? "locked" : "cancelled", into, report);
+    // It stopped partway (too many entries, a folder swapped under it): say what it wrote.
+    if (report) return restoreResult("failed", into, report, (e as Error).message);
     throw e;
   } finally {
     if (restoring === run) restoring = null;
