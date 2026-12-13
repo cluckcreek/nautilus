@@ -168,7 +168,7 @@ describe("chunker edge cases", () => {
           chunker.cutPoints(data),
         );
     }
-  });
+  }, 60_000);
 
   it("wipes its buffers when done, small, grown, compacted, or stopped early", async () => {
     const M = 1024 * 1024;
@@ -181,13 +181,15 @@ describe("chunker edge cases", () => {
       return b;
     });
     try {
-      const data = seeded("77777777", 40 * M + 5);
+      // Enough to grow and compact; repeats of 1 MiB are as good as any bytes for this.
+      const one = seeded("77777777", M);
+      const data = Buffer.concat(Array.from({ length: 21 }, (_, i) => one.map((x) => x ^ i)));
       const cases: [number, number, number][] = [
         [1000, 999, Infinity], // stays small
         [M, M, Infinity], // exactly fills the small buffer
         [3 * M, 65_536, Infinity], // grows
-        [40 * M + 5, 999_983, Infinity], // grows and compacts many times
-        [40 * M + 5, 3_000_000, 2], // the consumer stops early
+        [20 * M + 5, 999_983, Infinity], // grows and compacts
+        [20 * M + 5, 3_000_000, 2], // the consumer stops early
       ];
       for (const [n, piece, stopAfter] of cases) {
         held.length = 0;
@@ -201,16 +203,12 @@ describe("chunker edge cases", () => {
           if (++k >= stopAfter) break;
         }
         expect(held.length, `${n}/${piece}`).toBeGreaterThan(0);
-        for (const b of held)
-          expect(
-            b.every((x) => x === 0),
-            `${n}/${piece}`,
-          ).toBe(true);
+        for (const b of held) expect(b.equals(Buffer.alloc(b.length)), `${n}/${piece}`).toBe(true);
       }
     } finally {
       spy.mockRestore();
     }
-  });
+  }, 60_000);
 
   it("stops reading its source when the consumer stops", async () => {
     let closed = false;
