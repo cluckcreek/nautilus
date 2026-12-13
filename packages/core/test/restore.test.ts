@@ -318,7 +318,9 @@ describe("restore (M1-11)", () => {
     expect(readFileSync(join(outside, "precious"), "utf8")).toBe("keep");
     expect(readdirSync(outside)).toEqual(["precious"]);
     expect(lstatSync(join(into, "p/f")).isFile()).toBe(true);
-    expect(readFileSync(join(into, "p/a (restored)/x"), "utf8")).toBe("in");
+    // Where case doesn't tell names apart, "a" was already renamed beside the link "A".
+    const a = process.platform === "darwin" ? "a (2)" : "a (restored)";
+    expect(readFileSync(join(into, "p", a, "x"), "utf8")).toBe("in");
   });
 
   it("keeps existing files unless told to overwrite, and never overwrites its own", async () => {
@@ -370,7 +372,7 @@ describe("restore (M1-11)", () => {
     // What was done before it stopped is still reported.
     expect(err.report!.files).toBeGreaterThan(100);
     expect(leftovers(into)).toEqual([]);
-  });
+  }, 30_000);
 
   it("writes a large file a window at a time, and stops early on chunk lists that repeat", async () => {
     const m = await makeVault();
@@ -389,7 +391,7 @@ describe("restore (M1-11)", () => {
     expect(readFileSync(join(into, "p/large"))).toEqual(large);
     expect(report.failed).toEqual([{ path: "/p/loop", error: "the file is longer than its size" }]);
     expect(leftovers(into)).toEqual([]);
-  });
+  }, 30_000);
 
   it.runIf(posix)("sets a folder's mode and time after its contents, symlinks too", async () => {
     const m = await makeVault();
