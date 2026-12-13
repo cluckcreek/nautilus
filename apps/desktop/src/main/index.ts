@@ -287,8 +287,8 @@ async function tryUnattended(): Promise<void> {
     const d = await device();
     await unlock((known) => core.call("unlockWithVaultKey", saved, d, known));
     retryMs = 0;
-    // The user locked it while this ran: their lock wins.
-    if (userLocks !== locks) await core.call("lock");
+    // The user locked it while this ran, and hasn't unlocked it since: their lock wins.
+    if (userLocks !== locks && userLocked) await core.call("lock");
   } catch (e) {
     const err = e as Error;
     // Only a key that doesn't open this vault (another vault was made in the bucket) is erased.
@@ -299,8 +299,8 @@ async function tryUnattended(): Promise<void> {
     }
     console.warn(`opening the vault without asking failed: ${err.message}`);
     // Most likely the network isn't up yet (after a wake, at login): try again, less and less
-    // often. A rollback warning waits for the user instead.
-    if (err.name !== "RollbackError") {
+    // often. A rollback warning or a damaged vault.json waits for the user instead.
+    if (!["RollbackError", "AuthError", "FormatError", "UnsupportedError"].includes(err.name)) {
       retryMs = Math.min(RETRY_MAX_MS, retryMs ? retryMs * 2 : RETRY_FIRST_MS);
       retryTimer = setTimeout(unlockUnattended, retryMs);
     }
