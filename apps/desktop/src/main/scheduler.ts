@@ -120,6 +120,7 @@ export class Scheduler {
 
   /**
    * Forgets when runs last went (another bucket or vault): the next is due now, as a full scan.
+   * Callers lock the vault first, so a run under way ends "locked" and can't write old times back.
    */
   reset(): void {
     this.#lastRun = this.#lastFullScan = null;
