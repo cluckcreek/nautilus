@@ -87,6 +87,8 @@ const MIGRATIONS: readonly string[] = [
   ) STRICT;
   CREATE INDEX snapshots_device_time ON snapshots(device, time);
   `,
+  // 2: a folder's tree page IDs, so a folder that wasn't walked can reuse them (M1-08).
+  `ALTER TABLE files ADD COLUMN tree BLOB;`,
 ];
 
 /** The schema version this code writes. */
@@ -115,6 +117,11 @@ export interface FileState {
   inode: string;
   /** Files: data chunk IDs in order; null until the file has been stored. */
   chunks: Uint8Array[] | null;
+  /**
+   * Folders: the tree page IDs the last committed snapshot stored it as; null or absent if not
+   * known (never stored, or the database was rebuilt), and then the folder must be walked.
+   */
+  tree?: Uint8Array[] | null;
 }
 
 /** Where a chunk is stored. */
@@ -421,11 +428,12 @@ export class StateDb {
   putFile(f: FileState): void {
     checkId(f.fileId, 16);
     this.#stmt(
-      `INSERT INTO files (root_id, path, file_id, kind, size, mode, mtime_ns, ctime_ns, inode, chunks)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO files (root_id, path, file_id, kind, size, mode, mtime_ns, ctime_ns, inode, chunks, tree)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (root_id, path) DO UPDATE SET file_id = excluded.file_id, kind = excluded.kind,
          size = excluded.size, mode = excluded.mode, mtime_ns = excluded.mtime_ns,
-         ctime_ns = excluded.ctime_ns, inode = excluded.inode, chunks = excluded.chunks`,
+         ctime_ns = excluded.ctime_ns, inode = excluded.inode, chunks = excluded.chunks,
+         tree = excluded.tree`,
     ).run(
       f.rootId,
       f.path,
@@ -437,6 +445,7 @@ export class StateDb {
       f.ctimeNs,
       f.inode,
       f.chunks ? joinIds(f.chunks) : null,
+      f.tree?.length ? joinIds(f.tree) : null,
     );
   }
 
@@ -627,6 +636,7 @@ function fileFromRow(r: Row): FileState {
     ctimeNs: r.ctime_ns as bigint,
     inode: r.inode as string,
     chunks: r.chunks === null ? null : splitIds(bytes(r.chunks)),
+    tree: r.tree === null || r.tree === undefined ? null : splitIds(bytes(r.tree)),
   };
 }
 

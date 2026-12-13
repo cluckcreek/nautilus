@@ -202,5 +202,5 @@ export {
 } from "./lock/lock.js";
 export * from "./pack/index.js";
 export * from "./scan/index.js";
-
+export * from "./tree/index.js";
 export * from "./restore/index.js";

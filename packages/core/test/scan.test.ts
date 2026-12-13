@@ -64,6 +64,7 @@ function record(db: StateDb, rootId: number, dirs: ScannedDir[]) {
           ctimeNs: c.ctimeNs,
           inode: c.inode,
           chunks: c.kind === "file" && !c.racy ? (c.chunks ?? [randomBytes(32)]) : null,
+          tree: c.kind === "dir" ? [randomBytes(32)] : null,
         });
       }
     }
