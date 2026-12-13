@@ -22,6 +22,7 @@ import {
   type RestoreReport,
   S3Store,
   StateDb,
+  UploadLimit,
   VAULT_JSON_KEY,
   type PendingRecoveryKey,
   type UnlockedVault,
@@ -109,11 +110,15 @@ let anchor: VaultAnchor | null = null;
 /** The bucket `store`, `vault` and `anchor` belong to. */
 let bucket: string | null = null;
 
+/** The upload cap main set (M1-21), shared by every store this process makes. */
+const uploadLimit = new UploadLimit();
+
 const storeFor = (c: StorageConfig) =>
   new S3Store({
     bucket: c.bucket,
     region: c.region,
     credentials: c.credentials,
+    uploadLimit,
     ...(c.endpoint ? { endpoint: c.endpoint, forcePathStyle: true } : {}),
   });
 
@@ -177,6 +182,8 @@ function openState(v: UnlockedVault): void {
 /** The backup run in progress, if any: locking the vault cancels it. */
 interface Run {
   abort: AbortController;
+  /** Stopped because the connection became metered, not cancelled by the user. */
+  paused?: boolean;
   progress: BackupProgressInfo | null;
 }
 let running: Run | null = null;
@@ -438,7 +445,11 @@ async function backup(full: boolean): Promise<BackupOutcome> {
   } catch (e) {
     if (run.abort.signal.aborted)
       // Locking the vault cancels a run: it runs again once unlocked (main's scheduler).
-      return vault !== v || v.locked ? { outcome: "locked" } : { outcome: "cancelled" };
+      return vault !== v || v.locked
+        ? { outcome: "locked" }
+        : run.paused
+          ? { outcome: "paused" }
+          : { outcome: "cancelled" };
     throw e;
   } finally {
     // A run that didn't finish leaves what it took for the next one.
@@ -540,6 +551,16 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
 
   async cancelBackup() {
     running?.abort.abort();
+  },
+
+  async pauseBackup() {
+    if (!running) return;
+    running.paused = true;
+    running.abort.abort();
+  },
+
+  async setUploadLimit(bytesPerSecond) {
+    uploadLimit.bytesPerSecond = bytesPerSecond;
   },
 
   async backupProgress() {

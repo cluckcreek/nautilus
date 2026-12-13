@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { BUCKET, REGION, ScheduleSchema } from "../shared/api.js";
+import { BUCKET, NetworkSchema, REGION, ScheduleSchema } from "../shared/api.js";
 
 /** Non-secret settings, in the user data directory. Secrets go in SafeStorageSecretStore. */
 const ConfigSchema = z.object({
@@ -26,6 +26,8 @@ const ConfigSchema = z.object({
     .optional(),
   /** How often backups run; the defaults (hourly, a full rescan daily) when absent. */
   schedule: ScheduleSchema.optional(),
+  /** Upload cap and metered connections; no cap, and pausing on metered, when absent. */
+  network: NetworkSchema.optional(),
   /** When the last backup run ended, and the last full rescan that worked (ms since the epoch). */
   lastRun: z.number().int().nonnegative().optional(),
   lastFullScan: z.number().int().nonnegative().optional(),

@@ -47,7 +47,11 @@ async function shot(page: Page, name: string) {
   if (shotDir) await page.screenshot({ path: join(shotDir, `${name}.png`) });
 }
 
-async function launch(userData: string, extraArgs: string[] = []) {
+async function launch(
+  userData: string,
+  extraArgs: string[] = [],
+  extraEnv: Record<string, string> = {},
+) {
   const app = await _electron.launch({
     executablePath: electronBin,
     // The container has no user namespaces for Chromium's OS sandbox. The renderer's
@@ -60,6 +64,7 @@ async function launch(userData: string, extraArgs: string[] = []) {
       NAUTILUS_TEST_FAST_KDF: "1",
       NAUTILUS_TEST_WATCH_DEBOUNCE_MS: "500",
       NAUTILUS_TEST_CHANGES_GAP_MS: "0",
+      ...extraEnv,
     },
   });
   open.push(app);
@@ -439,6 +444,58 @@ describe.runIf(enabled)("desktop app", () => {
     await folders.getByRole("button", { name: "Remove" }).click();
     await folders.getByRole("button", { name: "Stop backing it up" }).click();
     await expect.poll(() => folders.textContent()).toContain("No folders yet");
+  });
+
+  it("waits while the connection is metered, and keeps to the upload speed set", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const meteredFile = join(userData, "metered");
+    writeFileSync(meteredFile, "1");
+    const bucket = await newBucket();
+    const { app, page } = await launch(userData, [], {
+      NAUTILUS_TEST_METERED_FILE: meteredFile,
+      NAUTILUS_TEST_METERED_CHECK_MS: "300",
+    });
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    const source = mkdtempSync(join(tmpdir(), "nt-src-"));
+    writeFileSync(join(source, "big.bin"), randomBytes(600_000));
+    await app.evaluate(({ dialog }, path) => {
+      dialog.showOpenDialog = (async () => ({
+        canceled: false,
+        filePaths: [path],
+      })) as unknown as typeof dialog.showOpenDialog;
+    }, source);
+    await page.getByRole("button", { name: "Add a folder…" }).click();
+
+    const backups = page.getByRole("region", { name: "Backups" });
+    await backups.getByLabel("Upload speed").selectOption("125");
+    await expect
+      .poll(
+        () =>
+          (JSON.parse(readFileSync(join(userData, "config.json"), "utf8")) as { network?: unknown })
+            .network,
+      )
+      .toEqual({ uploadKBps: 125, pauseOnMetered: true });
+    expect(await backups.getByLabel("Pause on metered connections").isChecked()).toBe(true);
+
+    // Metered: "Back up now" waits.
+    await backups.getByRole("button", { name: "Back up now" }).click();
+    await expect
+      .poll(() => page.getByTestId("backup-status").textContent())
+      .toContain("this connection is metered");
+    await shot(page, "10-metered");
+    const snapshots = async () =>
+      (await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: "snapshots/" })))
+        .KeyCount ?? 0;
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(await snapshots()).toBe(0);
+
+    // Not any more: the run starts by itself, and 600 kB at 125 kB/s takes seconds.
+    const started = Date.now();
+    writeFileSync(meteredFile, "0");
+    await expect.poll(snapshots, { timeout: 30_000 }).toBe(1);
+    expect(Date.now() - started).toBeGreaterThan(3000);
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {

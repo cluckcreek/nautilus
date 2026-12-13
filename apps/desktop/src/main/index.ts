@@ -3,7 +3,7 @@
  * (decrypted from the keychain only to hand to the core process) but never the vault key,
  * which lives only in the core process.
  */
-import { copyFile } from "node:fs/promises";
+import { copyFile, readFile } from "node:fs/promises";
 import { join, normalize, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -35,6 +35,7 @@ import {
   type BackupStatus,
   type LastResult,
   type Method,
+  type Network,
   type Params,
   type Result,
   type Results,
@@ -44,6 +45,7 @@ import { DEFAULT_SCHEDULE, Scheduler, walksAll, type RunOutcome } from "./schedu
 import { ConfigFile, type Config } from "./config.js";
 import { CoreError, CoreHost } from "./core-host.js";
 import { SafeStorageSecretStore } from "./secret-store.js";
+import { canTellMetered as osCanTell, isMetered as osMetered } from "./metered.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const dev = !app.isPackaged;
@@ -56,6 +58,9 @@ const testEnv = {
   watchDebounceMs: dev ? process.env.NAUTILUS_TEST_WATCH_DEBOUNCE_MS : undefined,
   /** Least time between a run and one asked for by changes alone (default 5 minutes). */
   changesGapMs: dev ? Number(process.env.NAUTILUS_TEST_CHANGES_GAP_MS ?? NaN) : NaN,
+  /** A file saying whether the connection is metered ("1") in place of the OS, and how often to look. */
+  meteredFile: dev ? process.env.NAUTILUS_TEST_METERED_FILE : undefined,
+  meteredCheckMs: dev ? Number(process.env.NAUTILUS_TEST_METERED_CHECK_MS ?? NaN) : NaN,
 };
 if (testEnv.userData) app.setPath("userData", testEnv.userData);
 
@@ -263,8 +268,55 @@ function withoutRunTimes(c: Config): Config {
 /** What the last finished run backed up, for the status screen. Not kept across restarts. */
 let lastResult: LastResult | null = null;
 
+// ---- network use (M1-21) ----
+
+const DEFAULT_NETWORK: Network = { uploadKBps: 0, pauseOnMetered: true };
+let network: Network = DEFAULT_NETWORK;
+/** The connection as last checked: null where the OS doesn't say. */
+let metered: boolean | null = null;
+/** Backups are waiting for a connection that isn't metered. */
+let pausedForMetered = false;
+/** How often the connection is checked while the app runs, where the OS can say. */
+const METERED_CHECK_MS = Number.isFinite(testEnv.meteredCheckMs) ? testEnv.meteredCheckMs : 60_000;
+const canTellMetered = () => !!testEnv.meteredFile || osCanTell();
+const isMetered = async (): Promise<boolean | null> => {
+  const f = testEnv.meteredFile;
+  if (!f) return osMetered();
+  return (await readFile(f, "utf8").catch(() => "0")).trim() === "1";
+};
+
+const pauses = () => network.pauseOnMetered && metered === true;
+
+/**
+ * Checks the connection: a run under way stops (and waits) when it becomes metered, and runs that
+ * waited for that start once it no longer is.
+ */
+async function checkMetered(): Promise<void> {
+  metered = await isMetered();
+  if (pauses()) {
+    if (scheduler?.status().running) void core.call("pauseBackup").catch(() => {});
+  } else if (pausedForMetered) {
+    pausedForMetered = false;
+    scheduler?.unlocked();
+  }
+}
+
 async function runBackup(full: boolean): Promise<RunOutcome> {
+  if (network.pauseOnMetered && canTellMetered()) {
+    metered = await isMetered();
+    if (pauses()) {
+      // It waits, as for an unlock: checkMetered lets it go.
+      pausedForMetered = true;
+      return "locked";
+    }
+  }
+  // Set each run: the core process may have started again since.
+  await core.call("setUploadLimit", network.uploadKBps * 1000);
   const r = await core.call("backup", { full });
+  if (r.outcome === "paused") {
+    pausedForMetered = true;
+    return "locked";
+  }
   if (r.outcome === "done") {
     const { outcome: _o, ...rest } = r;
     void _o;
@@ -285,6 +337,7 @@ async function pickFolder(title: string, buttonLabel: string): Promise<string | 
 
 async function startScheduler(): Promise<void> {
   const c = await config.load();
+  network = c.network ?? DEFAULT_NETWORK;
   scheduler = new Scheduler({
     settings: c.schedule ?? DEFAULT_SCHEDULE,
     ...(c.lastRun !== undefined ? { lastRun: c.lastRun } : {}),
@@ -321,6 +374,10 @@ async function backupStatus(): Promise<BackupStatus> {
     lastOutcome: st.lastOutcome,
     lastError: st.lastError,
     lastResult,
+    network,
+    metered,
+    canTellMetered: canTellMetered(),
+    pausedForMetered,
   };
 }
 
@@ -465,6 +522,14 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
 
   backupStatus,
 
+  async setNetwork(n) {
+    await updateConfig((c) => ({ ...c, network: n }));
+    network = n;
+    await core.call("setUploadLimit", n.uploadKBps * 1000);
+    await checkMetered();
+    return backupStatus();
+  },
+
   async setSchedule(schedule) {
     const s = needScheduler();
     await updateConfig((c) => ({ ...c, schedule }));
@@ -578,6 +643,7 @@ else {
       void core.call("wake").catch(() => {});
       scheduler?.poke();
     });
+    if (canTellMetered()) setInterval(() => void checkMetered().catch(() => {}), METERED_CHECK_MS);
     createWindow();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
