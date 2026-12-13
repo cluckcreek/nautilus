@@ -93,6 +93,7 @@ export {
   parsePackTrailer,
   splitPack,
   MAX_PACK_BYTES,
+  MAX_RECORD,
   MIN_RECORD,
   TRAILER_LEN_BYTES,
   type ChunkLoc,
@@ -184,4 +185,5 @@ export {
   type SecretStore,
 } from "./secrets/secret-store.js";
 
+export * from "./pack/index.js";
 export * from "./scan/index.js";
