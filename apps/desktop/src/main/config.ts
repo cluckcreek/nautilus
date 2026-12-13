@@ -29,6 +29,8 @@ const ConfigSchema = z.object({
   /** When the last backup run ended, and the last full rescan that worked (ms since the epoch). */
   lastRun: z.number().int().nonnegative().optional(),
   lastFullScan: z.number().int().nonnegative().optional(),
+  /** When the last run that walked every folder ended (runs for changes alone don't). */
+  lastWalk: z.number().int().nonnegative().optional(),
 });
 export type Config = z.infer<typeof ConfigSchema>;
 

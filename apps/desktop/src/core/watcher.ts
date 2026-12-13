@@ -17,7 +17,8 @@
  * represented; and when too many paths pile up. On Linux a folder created or moved into a root is
  * watched only at its top, so the root's watch is started again after the run that takes it.
  */
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 
 /** What @parcel/watcher's subscribe gives, narrowed to what's used here. */
@@ -59,9 +60,9 @@ export interface ChangeWatcherOptions {
   now?: () => number;
   setTimer?: (f: () => void, ms: number) => unknown;
   clearTimer?: (t: unknown) => void;
-  /** For tests: whether a path is a folder, and a folder's identity. */
-  isDir?: (path: string) => boolean;
-  identity?: (path: string) => string | null;
+  /** For tests: whether a path is a folder with folders in it, and a folder's identity. */
+  hasSubdirs?: (path: string) => boolean;
+  identity?: (path: string) => Promise<string | null>;
 }
 
 /** What a run takes: per root it may narrow, the changed subtrees. Roots not in it get a full scan. */
@@ -116,18 +117,34 @@ function realOf(dir: string): string | null {
   }
 }
 
-function identityOf(path: string): string | null {
+async function identityOf(path: string): Promise<string | null> {
   try {
-    const s = statSync(path, { bigint: true });
+    const s = await stat(path, { bigint: true });
     return `${s.dev}:${s.ino}`;
   } catch {
     return null;
   }
 }
 
-function isDirectory(path: string): boolean {
+/** A folder's identity, or "unknown" if asking takes too long (a network mount gone away). */
+const IDENTITY_TIMEOUT_MS = 2000;
+const UNKNOWN = "unknown";
+async function within(p: Promise<string | null>): Promise<string | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<string>(
+    (r) => (timer = setTimeout(() => r(UNKNOWN), IDENTITY_TIMEOUT_MS)),
+  );
   try {
-    return lstatSync(path).isDirectory();
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Whether a folder has folders in it: one moved in whole rather than just made. */
+function hasSubdirs(path: string): boolean {
+  try {
+    return readdirSync(path, { withFileTypes: true }).some((d) => d.isDirectory());
   } catch {
     return false;
   }
@@ -219,7 +236,8 @@ export class ChangeWatcher {
       }
       w.sub = sub;
       w.real = realOf(w.dir!);
-      w.identity = (this.#o.identity ?? identityOf)(w.dir!);
+      w.identity = await within((this.#o.identity ?? identityOf)(w.dir!));
+      if (epoch !== this.#epoch || this.#roots.get(w.id) !== w) return;
       w.failures = 0;
       w.retryAt = 0;
     } catch (e) {
@@ -242,12 +260,20 @@ export class ChangeWatcher {
   }
 
   /** What changed since the last take, for a run. A full run calls it too, to start afresh. */
-  take(): Taken {
+  async take(): Promise<Taken> {
+    // A folder replaced (or unmounted) under its watch: the watch is of something else. One that
+    // doesn't answer can't vouch for anything either.
+    await Promise.all(
+      [...this.#roots.values()].map(async (w) => {
+        if (!w.sub) return;
+        const id = await within((this.#o.identity ?? identityOf)(w.dir!));
+        if (w.sub && this.#roots.get(w.id) === w && (id === UNKNOWN || id !== w.identity))
+          this.#drop(w);
+      }),
+    );
     const changed = new Map<number, Uint8Array[]>();
     const took: { w: Watched; full: boolean; paths: Set<string> }[] = [];
     for (const w of this.#roots.values()) {
-      // The folder was replaced (or unmounted) under its watch: the watch is of something else.
-      if (w.sub && (this.#o.identity ?? identityOf)(w.dir!) !== w.identity) this.#drop(w);
       // A root that isn't watched right now can't say what changed.
       const full = w.full || !w.sub;
       if (!full)
@@ -323,9 +349,10 @@ export class ChangeWatcher {
         );
         if (bad === 0) w.full = true;
         else w.paths.add((bad > 0 ? parts.slice(0, bad) : parts).join("/"));
-        // Linux watches a folder that comes in, but not the folders inside it.
+        // Linux watches a folder that comes in, but not the folders already inside it (moved in
+        // whole, or made by mkdir -p before the watch on it was set).
         if (this.#platform === "linux" && ev.type === "create" && !w.restart)
-          if ((this.#o.isDir ?? isDirectory)(ev.path)) w.restart = true;
+          if ((this.#o.hasSubdirs ?? hasSubdirs)(ev.path)) w.restart = true;
       }
       this.#cap(w);
     }

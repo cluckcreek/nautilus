@@ -249,7 +249,7 @@ async function backup(full: boolean): Promise<BackupOutcome> {
   const run: Run = { abort: new AbortController(), progress: null };
   running = run;
   // What changed since the last run. A full run takes it too: it covers all of it.
-  const took = watcher.take();
+  const took = await watcher.take();
   let taken: Taken | null = took;
   try {
     await mkdir(spoolDir, { recursive: true });

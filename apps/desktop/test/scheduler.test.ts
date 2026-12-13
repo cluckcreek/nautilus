@@ -86,7 +86,11 @@ describe("Scheduler", () => {
     expect(runs[0]!.req).toEqual({ full: true, reason: "schedule" });
     await time.advance(10 * MIN);
     await runs[0]!.finish("done");
-    expect(finished[0]!.times).toEqual({ lastRun: time.now, lastFullScan: time.now });
+    expect(finished[0]!.times).toEqual({
+      lastRun: time.now,
+      lastFullScan: time.now,
+      lastWalk: time.now,
+    });
     expect(s.status().next).toBe(time.now + HOUR);
 
     await time.advance(HOUR - 1);
@@ -234,7 +238,7 @@ describe("Scheduler", () => {
     expect(s.status()).toMatchObject({ lastOutcome: "failed", lastError: "the network is down" });
     expect(finished[0]!.outcome).toBe("failed");
     // A full scan that failed isn't one: the next run is full again.
-    expect(finished[0]!.times).toEqual({ lastRun: time.now });
+    expect(finished[0]!.times).toEqual({ lastRun: time.now, lastWalk: time.now });
     await time.advance(HOUR - 1);
     expect(runs).toHaveLength(1);
     await time.advance(1);
@@ -336,5 +340,28 @@ describe("Scheduler", () => {
     s.trigger({ full: false, reason: "schedule" });
     await runs[0]!.finish("done");
     expect(runs[1]!.req).toEqual({ full: false, reason: "schedule" });
+  });
+
+  it("runs for changes don't put off the hourly run that walks everything", async () => {
+    const t0 = 1_000_000_000_000;
+    const { s, time, runs, finished } = setup({
+      lastRun: t0,
+      lastWalk: t0,
+      lastFullScan: t0,
+      changesGapMs: 5 * MIN,
+    });
+    s.start();
+    // A file that never stops changing: the watcher asks every 5 minutes.
+    for (let i = 0; i < 24; i++) {
+      await time.advance(5 * MIN);
+      s.trigger({ full: false, reason: "changes" });
+      const last = runs.at(-1);
+      if (last && !finished.some((f) => f.req === last.req)) await last.finish("done");
+    }
+    const scheduled = runs.filter((r) => r.req.reason === "schedule");
+    expect(scheduled.length).toBeGreaterThanOrEqual(1);
+    expect(finished.find((f) => f.req.reason === "schedule")!.times).toMatchObject({
+      lastWalk: expect.any(Number),
+    });
   });
 });
