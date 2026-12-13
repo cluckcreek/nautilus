@@ -137,6 +137,71 @@ stays.
 It exits 0 when everything was restored and verified, 1 when some files weren't (they're
 listed), and 2 for a usage error or a vault it can't open.
 
+### If the app is gone
+
+Everything needed to get your files back is in the bucket, your head and this repository. You
+don't need the computer that made the backups, or the Nautilus app.
+
+**What you need**
+
+- The bucket's name and region: the `BucketName` and `Region` outputs of the CloudFormation stack
+  (AWS console → CloudFormation → your Nautilus stack → Outputs). The bucket outlives the stack:
+  if the stack is gone, look in the S3 console for a bucket named `nautilus-` and a code.
+- Your passphrase, or the 24 recovery words you wrote down when you made the vault. Either one
+  opens it. Without both, nobody can read the backups, including you.
+- AWS credentials that can list the bucket and read its objects. The device users' keys work, but
+  they live on the computers that are gone, so make new ones (below).
+- A computer with [Node.js](https://nodejs.org/) 22.15 or later and git.
+
+**Credentials.** Sign in to the AWS console with the account that owns the stack. In IAM, create a
+user for the restore (no console access), and give it this inline policy, which can only read,
+with `BUCKET` replaced by the bucket's name:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::BUCKET" },
+    { "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::BUCKET/*" }
+  ]
+}
+```
+
+Create an access key for it (Security credentials → Create access key → "Command Line Interface"),
+and hand it to the CLI through the environment:
+
+```sh
+export AWS_ACCESS_KEY_ID=AKIA...
+export AWS_SECRET_ACCESS_KEY=...
+```
+
+Anything else the AWS SDK understands works as well, such as `AWS_PROFILE` with an SSO profile.
+Delete the access key when you are done.
+
+**Restore.**
+
+```sh
+git clone https://github.com/cluckcreek/nautilus.git && cd nautilus
+corepack enable && pnpm install --frozen-lockfile
+pnpm restore snapshots --bucket BUCKET --region REGION          # newest last
+pnpm restore ls latest --bucket BUCKET --region REGION          # what's in the newest
+pnpm restore restore latest --to ~/restored --bucket BUCKET --region REGION
+```
+
+Add `--recovery` to any of them to type the recovery words instead of the passphrase. Give a
+snapshot name (or the start of one) from the `snapshots` list instead of `latest` to restore an
+older one, and a path inside it to restore just that folder or file. Each folder that was backed up
+comes back as a folder of the same name under `--to`.
+
+Check the exit code (`echo $?`): 0 means every file was restored and its contents checked against
+the backup. Anything listed as not restored is worth a second run: a damaged object is reported
+rather than skipped silently, and the CLI tries every copy of a chunk the bucket holds.
+
+Once you have your files, install Nautilus again, connect it to the same bucket, and unlock with
+your passphrase or recovery words: the new computer joins the vault and backs up as before. If the
+passphrase is what you lost, unlock with the recovery words each time: the app can't set a new
+passphrase yet.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

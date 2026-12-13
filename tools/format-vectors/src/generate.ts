@@ -1606,14 +1606,44 @@ function pack() {
   });
 
   const snapKey = `snapshots/${hex(det("snapshot-name", 32))}`;
-  const snapPayload = cbor({
+  const snapBody = {
     v: 1,
     time: createdMs,
     device: det("device-laptop", 16),
     roots: [{ path: "/home/user/Documents", tree: [treeId] }],
     tags: ["vector"],
     stats: { files: 2, bytes: hello.length + big.length, newBytes: hello.length + big.length },
+  };
+  const snapPayload = cbor(snapBody);
+  const root = snapBody.roots[0]!;
+  const badSnapshot = (label: string, body: Record<string, unknown>) => ({
+    label,
+    payload: hex(cbor(body)),
+    error: "FormatError",
   });
+  const without = (k: string) =>
+    Object.fromEntries(Object.entries(snapBody).filter(([x]) => x !== k));
+  const malformedSnapshots = [
+    // time-ms is a uint (§3): a time before 1970 is never written, and readers refuse it.
+    badSnapshot("negative time", { ...snapBody, time: -1 }),
+    badSnapshot("time as text", { ...snapBody, time: "2026-01-01T00:00:00Z" }),
+    badSnapshot("no time", without("time")),
+    badSnapshot("no device", without("device")),
+    badSnapshot("device of 15 bytes", { ...snapBody, device: det("device-laptop", 15) }),
+    badSnapshot("no roots", { ...snapBody, roots: [] }),
+    badSnapshot("root without tree pages", { ...snapBody, roots: [{ ...root, tree: [] }] }),
+    badSnapshot("tree page ID of 31 bytes", {
+      ...snapBody,
+      roots: [{ ...root, tree: [treeId.subarray(0, 31)] }],
+    }),
+    badSnapshot("root path that is a number", { ...snapBody, roots: [{ ...root, path: 7 }] }),
+    badSnapshot("parent of 31 bytes", { ...snapBody, parent: det("parent", 31) }),
+    badSnapshot("tag that is bytes", { ...snapBody, tags: [Buffer.from("vector")] }),
+    badSnapshot("negative stats.files", {
+      ...snapBody,
+      stats: { ...snapBody.stats, files: -1 },
+    }),
+  ];
   const snapshot = seal({
     key: keys.meta,
     type: 0x40,
@@ -1637,6 +1667,9 @@ function pack() {
     malformedNote:
       "Each malformed pack has the same S3 key as pack. Reading its trailer and opening every record it lists must fail with the given class.",
     malformed,
+    malformedSnapshotsNote:
+      "Snapshot payloads (§10) that readers must reject with the given class when parsing them.",
+    malformedSnapshots,
     treePayload: hex(tree),
     expectedRestore: [
       { path: "/home/user/Documents/big.txt", kind: "file", mode: 0o644, mtime, content: hex(big) },

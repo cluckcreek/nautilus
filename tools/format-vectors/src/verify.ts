@@ -423,6 +423,10 @@ export async function verifyAll(dir = VECTOR_DIR): Promise<Result[]> {
     check(`pack: rejects ${c.label}`, () =>
       expectError(() => readPack(fromHex(c.bytes), pk.pack.key, keys, vaultIdP), c.error),
     );
+  for (const c of pk.malformedSnapshots)
+    check(`pack: rejects snapshot with ${c.label}`, () =>
+      expectError(() => parseSnapshot(fromHex(c.payload)), c.error),
+    );
   check("pack: index file matches trailer", () => {
     const payload = openEnvelope({
       envelope: fromHex(pk.index.envelope),

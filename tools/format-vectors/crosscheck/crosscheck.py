@@ -439,6 +439,29 @@ def list_of(x, check_item):
     return x
 
 
+def parse_snapshot(payload):
+    """A snapshot payload (§10)."""
+    s = cbor_body(payload)
+    uint(s.get("time"))
+    raw(s.get("device"), 16)
+
+    def root(r):
+        record(r)
+        need(isinstance(r.get("path"), (str, bytes)), "root path")
+        need(list_of(r.get("tree"), lambda i: raw(i, 32)), "root without tree pages")
+
+    need(list_of(s.get("roots"), root), "no roots")
+    if "parent" in s:
+        raw(s["parent"], 32)
+    if "tags" in s:
+        list_of(s["tags"], text)
+    if "stats" in s:
+        record(s["stats"])
+        for k in ("files", "bytes", "newBytes"):
+            uint(s["stats"].get(k))
+    return s
+
+
 def open_vault_body(doc, vk):
     payload = open_envelope(
         b64u(doc["body"]), 0x02, subkeys(vk)["body"], b64u(doc["vaultId"]), "vault.json"
@@ -666,7 +689,9 @@ def main():
     for kind, type_ in (("index", 0x30), ("snapshot", 0x40)):
         c = pk[kind]
         check(kind, lambda: open_envelope(h(c["envelope"]), type_, keys["meta"], vid, c["key"]).hex() == c["payload"])
-    root = cbor(h(pk["snapshot"]["payload"]))["roots"][0]
+    for c in pk["malformedSnapshots"]:
+        check(f"snapshot {c['label']}", lambda: parse_snapshot(h(c["payload"])), c["error"])
+    root = parse_snapshot(h(pk["snapshot"]["payload"]))["roots"][0]
 
     def restore():
         got = []

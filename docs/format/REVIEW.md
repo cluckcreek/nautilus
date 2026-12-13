@@ -1041,3 +1041,30 @@ for** before it is frozen, and all the resolutions above are part of what that r
 **Runs at `9f35385`.** `pnpm test` 414 passed, 19 skipped (S3 tests against SeaweedFS), desktop e2e
 25 passed, crash harness 9 scenarios × 100 seeds without violations, fuzzers 7 × 20 s without
 findings, `vectors:verify` 309/309, `vectors:crosscheck` 321/321.
+
+## M1 follow-ups (2026-12-13)
+
+Not a review pass. These are places where writing the M1 backup engine, restore and the independent
+CLI (`packages/restore-cli`) found `v1.md` less precise than the code. Each was fixed in the spec
+without a breaking change: every reader already behaved as the fixed text says, and no writer could
+produce what it now rejects. Vectors now pin each down, and core, the CLI's reader and the Python
+cross-check (`tools/format-vectors/crosscheck`) all pass them.
+
+### 39. Negative times (Low)
+
+§3 said CBOR times are "integers", which allows a negative `time-ms`. All three readers already
+rejected one, as every codec checks these fields as `uint`. A reader written from the text alone
+could accept a snapshot dated before 1970 that the others refuse, so they would list different
+snapshots for the same bucket. Fix: `time-ms = uint`, and readers MUST reject a negative one
+(**FormatError**). New vectors: `pack.json` → `malformedSnapshots`, which also covers the other
+§10 rules (missing fields, empty `roots` and `tree`, wrong ID lengths, a tag that isn't text,
+negative stats). File timestamps (`timespec`) keep signed seconds.
+
+### 40. Records too short to be envelopes (Low)
+
+§8.2 didn't say what a reader does with a `chunk-loc` whose length is under 41 bytes (the shortest
+envelope, 43 bytes, less the two bytes a record leaves off). §6.2 step 1 rejects such an envelope
+once a record is opened, but a reader that only checks the trailer (to rebuild the index, §8.3)
+would accept it. Core and the CLI already rejected it while parsing the trailer. Fix: readers MUST
+reject such a record before opening any. The vector `pack.json` → `malformed` → "record too short to
+be one" already covered it.
