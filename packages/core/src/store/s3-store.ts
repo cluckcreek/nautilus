@@ -54,7 +54,8 @@ export interface S3StoreOptions {
   /**
    * Caps the upload rate (M1-21). While it has a rate, bodies over one slice (packs, large indexes)
    * stream a slice at a time, and those PUTs aren't retried by the SDK (a stream can't be sent
-   * twice): the backup's RetryingStore, which they all go through, retries them whole. Smaller
+   * twice): a caller that wants them retried wraps the store in a RetryingStore, as the backup
+   * engine does, which retries them whole. Smaller
    * bodies aren't paced, and keep the SDK's retries.
    */
   uploadLimit?: UploadLimit;
