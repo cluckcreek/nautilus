@@ -35,13 +35,13 @@ jobs:
           - snapshot
           - lock
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - run: pnpm build
       - run: pnpm fuzz ${{ matrix.target }} --time ${{ inputs.fuzz-seconds || '3600' }}
       - name: Upload crashing inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: fuzz-crashers-${{ matrix.target }}
           path: packages/core/fuzz/.work/crashers/
@@ -60,7 +60,7 @@ jobs:
           - mode: process
             seeds: 500
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       # Without --from the CLI picks a random start seed and prints it; a failure prints the
       # seed and the command to replay it.
@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - name: S3 emulator
         run: sh tools/ci/s3-emulator.sh
@@ -111,7 +111,7 @@ jobs:
           df -h /
           # Corpus, packs on the emulator and the restore: about 31 GiB. Fail now, not at ENOSPC.
           test "$(df --output=avail -B1G / | tail -1)" -ge 32
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - name: S3 emulator
         run: sh tools/ci/s3-emulator.sh
@@ -120,7 +120,7 @@ jobs:
       - name: Summary
         if: always()
         run: test -f bench.md && cat bench.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: bench
@@ -134,7 +134,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - run: pnpm build
       - run: pnpm vitest run --project core --testTimeout 600000
@@ -146,7 +146,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - run: pnpm vectors
       - name: No difference from the checked-in vectors
