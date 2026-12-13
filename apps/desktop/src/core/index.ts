@@ -12,6 +12,7 @@ import {
   randomBytes,
   rebuildState,
   RollbackError,
+  runBackup,
   S3Store,
   StateDb,
   VAULT_JSON_KEY,
@@ -19,7 +20,8 @@ import {
   type UnlockedVault,
   type VaultAnchor,
 } from "@nautilus/core";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { VaultInfo } from "../shared/api.js";
 import type {
   CoreCalls,
@@ -27,6 +29,8 @@ import type {
   CoreRequest,
   CoreResponse,
   CoreResults,
+  BackupOutcome,
+  BackupProgressInfo,
   DeviceInfo,
   Known,
   StorageConfig,
@@ -112,7 +116,15 @@ function openState(v: UnlockedVault): void {
   }
 }
 
+/** The backup run in progress, if any: locking the vault cancels it. */
+interface Run {
+  abort: AbortController;
+  progress: BackupProgressInfo | null;
+}
+let running: Run | null = null;
+
 function lock(): void {
+  running?.abort.abort();
   state?.close();
   state = null;
   noteAnchor();
@@ -164,6 +176,62 @@ async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<void> {
 
 /** Wakes from sleep, for backup runs (runBackup's `wake`, M1-10) to check their lock. */
 export const wakeEvents = new EventTarget();
+
+/**
+ * One backup run of every root (M1-14). Main's scheduler decides when; this refuses a second run
+ * at once. "locked": the vault isn't open, so nothing ran.
+ */
+async function backup(): Promise<BackupOutcome> {
+  if (running) throw new Error("a backup is already running");
+  if (!vault || vault.locked) return { outcome: "locked" };
+  const v = vault;
+  if (!stateDir) throw new Error("no state folder was given");
+  // Opening it may have failed at unlock (it never stands in the way of that): try again.
+  if (!state) openState(v);
+  if (!state) throw new Error("the state database couldn't be opened (see the log)");
+  if (!deviceId) throw new Error("this computer isn't registered with the vault yet");
+  const db = state;
+  const roots = db.listRoots();
+  if (roots.length === 0) return { outcome: "nothing" };
+  // The app's data folder (state, spool, config) is never backed up; packs spool beside the state.
+  const dataDir = dirname(stateDir);
+  const spoolDir = join(dataDir, "spool", v.vaultId.toString("hex"));
+  const run: Run = { abort: new AbortController(), progress: null };
+  running = run;
+  try {
+    await mkdir(spoolDir, { recursive: true });
+    const r = await runBackup(v, v.store, db, roots, {
+      device: Buffer.from(deviceId, "hex"),
+      spoolDir,
+      excludedPaths: [dataDir],
+      signal: run.abort.signal,
+      wake: wakeEvents,
+      onProgress: (p) =>
+        (run.progress = {
+          phase: p.phase,
+          files: p.files,
+          bytes: p.bytes,
+          newBytes: p.newBytes,
+          packs: p.packs,
+        }),
+    });
+    return {
+      outcome: "done",
+      snapshot: r.snapshot,
+      files: r.stats.files,
+      bytes: r.stats.bytes,
+      newBytes: r.stats.newBytes,
+      issueCount: r.issueCount,
+    };
+  } catch (e) {
+    if (run.abort.signal.aborted)
+      // Locking the vault cancels a run: it runs again once unlocked (main's scheduler).
+      return vault !== v || v.locked ? { outcome: "locked" } : { outcome: "cancelled" };
+    throw e;
+  } finally {
+    if (running === run) running = null;
+  }
+}
 
 const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults[M]> } = {
   async configure(c) {
@@ -250,6 +318,20 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
 
   async wake() {
     wakeEvents.dispatchEvent(new Event("wake"));
+  },
+
+  // `full` will matter once the watcher (M1-15) narrows runs that aren't; until then every run
+  // walks everything.
+  async backup() {
+    return backup();
+  },
+
+  async cancelBackup() {
+    running?.abort.abort();
+  },
+
+  async backupProgress() {
+    return running ? (running.progress ?? { phase: "starting" }) : null;
   },
 };
 
