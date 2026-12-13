@@ -19,6 +19,7 @@ export const METHOD_NAMES = [
   "backupStatus",
   "setSchedule",
   "setUnattended",
+  "setNetwork",
   "listRoots",
   "addRoot",
   "removeRoot",

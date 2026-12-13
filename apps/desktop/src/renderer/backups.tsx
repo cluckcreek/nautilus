@@ -64,6 +64,10 @@ const OUTCOMES: Record<NonNullable<BackupStatus["lastOutcome"]>, string> = {
 };
 
 const INTERVALS = [15, 30, 60, 120, 360, 720, 1440];
+/** Upload caps offered, in kB/s. */
+const CAPS = [0, 125, 250, 500, 1000, 2500, 5000, 10000];
+const cap = (k: number) =>
+  k === 0 ? "No limit" : `${size(k * 1000)}/s (${((k * 8) / 1000).toLocaleString()} Mbit/s)`;
 const every = (m: number) => (m < 60 ? `${m} minutes` : m === 60 ? "hour" : `${m / 60} hours`);
 
 // ---- backup status ----
@@ -106,6 +110,10 @@ export function Backups({ onFinished }: { onFinished: () => void }) {
                 {p.newBytes !== undefined && ` · ${size(p.newBytes)} new`}
               </>
             )}
+          </p>
+        ) : st.pausedForMetered ? (
+          <p role="status">
+            <b>Paused:</b> this connection is metered. Backups go on once it isn&apos;t.
           </p>
         ) : st.waitingForUnlock ? (
           // The vault is open here, so what it waits for is the recovery key (see above).
@@ -205,6 +213,57 @@ export function Backups({ onFinished }: { onFinished: () => void }) {
           </select>
         </label>
       </div>
+      <div className="row">
+        <label className="inline">
+          Upload speed{" "}
+          <select
+            value={st.network.uploadKBps}
+            disabled={busy}
+            onChange={(e) => {
+              const uploadKBps = Number(e.target.value);
+              void run(
+                async () => update(await call("setNetwork", { ...st.network, uploadKBps })),
+                (e) => explain(e, "other"),
+              );
+            }}
+          >
+            {[...new Set([...CAPS, st.network.uploadKBps])]
+              .sort((a, b) => a - b)
+              .map((k) => (
+                <option key={k} value={k}>
+                  {cap(k)}
+                </option>
+              ))}
+          </select>
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={st.network.pauseOnMetered}
+            disabled={busy || !st.canTellMetered}
+            onChange={(e) => {
+              const pauseOnMetered = e.target.checked;
+              void run(
+                async () => update(await call("setNetwork", { ...st.network, pauseOnMetered })),
+                (e) => explain(e, "other"),
+              );
+            }}
+          />
+          Pause on metered connections
+        </label>
+      </div>
+      {!st.canTellMetered && (
+        <p className="muted">
+          This system doesn&apos;t say which connections are metered: limit the upload speed
+          instead.
+        </p>
+      )}
+      {st.meteredDetection === "iphone-hotspot" && (
+        <p className="muted">
+          On macOS only an iPhone&apos;s Personal Hotspot is recognised as metered: for other
+          metered connections, limit the upload speed.
+        </p>
+      )}
     </section>
   );
 }

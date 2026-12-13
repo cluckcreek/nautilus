@@ -1,4 +1,4 @@
-import type { Readable } from "node:stream";
+import { Readable } from "node:stream";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -8,6 +8,8 @@ import {
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
+import { sha256Base64 } from "./checksum.js";
+import { UPLOAD_SLICE, type UploadLimit } from "./upload-limit.js";
 import {
   ConflictError,
   FormatError,
@@ -49,6 +51,14 @@ export interface S3StoreOptions {
   forcePathStyle?: boolean;
   /** @internal Inject a client (tests). */
   client?: S3Client;
+  /**
+   * Caps the upload rate (M1-21). While it has a rate, bodies over one slice (packs, large indexes)
+   * stream a slice at a time, and those PUTs aren't retried by the SDK (a stream can't be sent
+   * twice): a caller that wants them retried wraps the store in a RetryingStore, as the backup
+   * engine does, which retries them whole. Smaller
+   * bodies aren't paced, and keep the SDK's retries.
+   */
+  uploadLimit?: UploadLimit;
 }
 
 interface AwsError {
@@ -62,6 +72,20 @@ const asBuffer = (a: Uint8Array): Buffer => Buffer.from(a.buffer, a.byteOffset, 
 
 function status(e: unknown): number | undefined {
   return (e as AwsError)?.$metadata?.httpStatusCode;
+}
+
+/** `body` as a stream that sends a slice whenever the limit allows. */
+function paced(body: Buffer, limit: UploadLimit, signal?: AbortSignal): Readable {
+  return Readable.from(
+    (async function* () {
+      for (let at = 0; at < body.length; at += UPLOAD_SLICE) {
+        const slice = body.subarray(at, at + UPLOAD_SLICE);
+        await limit.take(slice.length, signal);
+        yield slice;
+      }
+    })(),
+    { objectMode: false },
+  );
 }
 
 /** ", which has N bytes" from a 416's `Content-Range: bytes *\/N`, when the SDK kept it. */
@@ -129,15 +153,24 @@ function mapError(e: unknown, key: string): never {
  */
 export class S3Store implements ObjectStore {
   readonly #client: S3Client;
+  /** For capped PUTs: one attempt each. */
+  readonly #once: S3Client;
   readonly #bucket: string;
+  readonly #limit: UploadLimit | undefined;
 
   constructor(opts: S3StoreOptions) {
     this.#bucket = opts.bucket;
+    this.#limit = opts.uploadLimit;
     const config: S3ClientConfig = { region: opts.region };
     if (opts.credentials) config.credentials = opts.credentials;
     if (opts.endpoint) config.endpoint = opts.endpoint;
     if (opts.forcePathStyle) config.forcePathStyle = true;
     this.#client = opts.client ?? new S3Client(config);
+    // An injected client (tests) also serves capped PUTs, its own retries included: a retry would
+    // resend a stream already read, so tests that inject one mustn't make it retry.
+    this.#once =
+      opts.client ??
+      (opts.uploadLimit ? new S3Client({ ...config, maxAttempts: 1 }) : this.#client);
   }
 
   async get(key: string, opts?: GetOptions): Promise<StoredObject> {
@@ -250,19 +283,37 @@ export class S3Store implements ObjectStore {
     opts: PutOptions | undefined,
     cond: { IfNoneMatch?: string; IfMatch?: string },
   ) {
+    const limit = this.#limit;
+    // Only bodies over a slice are paced: the small ones (vault.json, snapshots, most indexes) cost
+    // next to nothing, and keep the SDK's retries, which callers outside a backup rely on.
+    const capped =
+      limit !== undefined && limit.bytesPerSecond > 0 && body.byteLength > UPLOAD_SLICE;
+    const signal = opts?.signal;
+    signal?.throwIfAborted();
     try {
-      const r = await this.#client.send(
+      const r = await (capped ? this.#once : this.#client).send(
         new PutObjectCommand({
           Bucket: this.#bucket,
           Key: key,
-          Body: body,
           ContentType: opts?.contentType ?? OCTET_STREAM,
           ChecksumAlgorithm: "SHA256",
+          ...(capped
+            ? {
+                // Paced a slice at a time. The checksum is given, so the SDK needn't read the
+                // stream to compute it, and S3 still checks every byte.
+                Body: paced(asBuffer(body), limit),
+                ContentLength: body.byteLength,
+                ChecksumSHA256: sha256Base64(body),
+              }
+            : { Body: body }),
           ...cond,
         }),
+        signal ? { abortSignal: signal } : undefined,
       );
       return { etag: r.ETag ?? "" };
     } catch (e) {
+      // Stopped on purpose: not a failure to retry.
+      if (signal?.aborted) throw signal.reason;
       mapError(e, key);
     }
   }

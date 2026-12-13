@@ -28,6 +28,11 @@ export interface GetOptions {
 export interface PutOptions {
   /** Defaults to application/octet-stream (spec §13). */
   contentType?: string;
+  /**
+   * Stops the upload (M1-21: a pause for a metered connection). The put then throws the signal's
+   * reason, and whether the object landed is unknown, as after a lost response.
+   */
+  signal?: AbortSignal;
 }
 
 export interface ListOptions {

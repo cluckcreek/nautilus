@@ -59,6 +59,13 @@ export interface CoreCalls {
   backup: [{ full: boolean }];
   /** Cancels the run in progress, if any; it then ends "cancelled". */
   cancelBackup: [];
+  /** Stops the run in progress because the connection is metered; it ends "paused". */
+  pauseBackup: [];
+  /**
+   * Caps uploads, in bytes a second; 0: no cap. An upload already paced keeps to the new rate from
+   * its next slice; one that began with no cap goes on unpaced.
+   */
+  setUploadLimit: [bytesPerSecond: number];
   /** The run in progress, or null. */
   backupProgress: [];
   listRoots: [];
@@ -89,7 +96,9 @@ export type BackupOutcome =
   | { outcome: "locked" }
   /** There is nothing to back up yet: no folders chosen. */
   | { outcome: "nothing" }
-  | { outcome: "cancelled" };
+  | { outcome: "cancelled" }
+  /** Stopped by pauseBackup: the connection became metered. */
+  | { outcome: "paused" };
 
 export interface BackupProgressInfo {
   phase: string;
@@ -117,6 +126,8 @@ export interface CoreResults {
   wake: void;
   backup: BackupOutcome;
   cancelBackup: void;
+  pauseBackup: void;
+  setUploadLimit: void;
   backupProgress: BackupProgressInfo | null;
   listRoots: RootsInfo;
   addRoot: RootsInfo;

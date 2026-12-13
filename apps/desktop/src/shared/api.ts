@@ -29,6 +29,18 @@ export const ScheduleSchema = z.object({
 });
 export type Schedule = z.infer<typeof ScheduleSchema>;
 
+/** Network use (M1-21). Kept in the app config. */
+export const NetworkSchema = z.object({
+  /** Upload cap in kilobytes (1000 bytes) a second; 0: no cap. */
+  uploadKBps: z.number().int().min(0).max(10_000_000),
+  /** Backups wait while the connection is metered, where the OS says so (Windows, macOS). */
+  pauseOnMetered: z.boolean(),
+});
+export type Network = z.infer<typeof NetworkSchema>;
+
+/** What a metered connection is recognised by: the OS, only an iPhone hotspot (macOS), nothing. */
+export type MeteredDetection = "os" | "iphone-hotspot" | "none";
+
 const passphrase = z.string().min(1).max(1024);
 /** A folder's ID in the state database. */
 const rootId = z.number().int().positive();
@@ -72,6 +84,7 @@ export const methods = {
    * when Nautilus starts or the computer wakes. Off erases the key.
    */
   setUnattended: z.tuple([z.boolean()]),
+  setNetwork: z.tuple([NetworkSchema]),
   /** The folders being backed up, with their exclude patterns. */
   listRoots: z.tuple([]),
   /** Asks the user for a folder (main shows the dialog: the renderer never names a path). */
@@ -144,6 +157,7 @@ export interface Results {
   backupStatus: BackupStatus;
   setSchedule: BackupStatus;
   setUnattended: AppState;
+  setNetwork: BackupStatus;
   listRoots: RootsInfo;
   addRoot: RootsInfo;
   removeRoot: RootsInfo;
@@ -259,6 +273,15 @@ export interface BackupStatus {
   lastError: string | null;
   /** The last run that finished, since the app started. */
   lastResult: LastResult | null;
+  network: Network;
+  /** Whether the connection is metered: null where the OS doesn't say. */
+  metered: boolean | null;
+  /** Whether this OS says which connections are metered at all. */
+  canTellMetered: boolean;
+  /** What a metered connection is recognised by. */
+  meteredDetection: MeteredDetection;
+  /** Backups are waiting for a connection that isn't metered. */
+  pausedForMetered: boolean;
 }
 
 export type Params<M extends Method> = z.infer<(typeof methods)[M]>;
