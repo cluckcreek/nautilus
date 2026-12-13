@@ -32,13 +32,15 @@ import {
   METHOD_NAMES,
   methods,
   type AppState,
+  type BackupStatus,
   type Method,
   type Params,
   type Result,
   type Results,
 } from "../shared/api.js";
 import type { DeviceInfo, Known, StorageConfig } from "../shared/core-protocol.js";
-import { ConfigFile } from "./config.js";
+import { DEFAULT_SCHEDULE, Scheduler, type RunOutcome } from "./scheduler.js";
+import { ConfigFile, type Config } from "./config.js";
 import { CoreError, CoreHost } from "./core-host.js";
 import { SafeStorageSecretStore } from "./secret-store.js";
 
@@ -219,7 +221,61 @@ async function unlock(run: (known: Known) => Promise<void>): Promise<AppState> {
     throw e;
   }
   refused = accepted = undefined;
+  scheduler?.unlocked();
   return state();
+}
+
+// ---- backups (M1-14) ----
+
+/** When backups run. Created once the config is loaded. */
+let scheduler: Scheduler | null = null;
+
+/** Saves part of the config, after any save already under way (they'd overwrite each other). */
+function updateConfig(f: (c: Config) => Config): Promise<void> {
+  const run = saving.then(async () => config.save(f(await config.load())));
+  saving = run.catch(() => {});
+  return run;
+}
+
+async function runBackup(full: boolean): Promise<RunOutcome> {
+  const r = await core.call("backup", { full });
+  return r.outcome;
+}
+
+async function startScheduler(): Promise<void> {
+  const c = await config.load();
+  scheduler = new Scheduler({
+    settings: c.schedule ?? DEFAULT_SCHEDULE,
+    ...(c.lastRun !== undefined ? { lastRun: c.lastRun } : {}),
+    ...(c.lastFullScan !== undefined ? { lastFullScan: c.lastFullScan } : {}),
+    run: (r) => runBackup(r.full),
+    onFinished: (_r, _outcome, times) =>
+      void updateConfig((c) => ({ ...c, ...times })).catch((e: unknown) =>
+        console.warn(`saving the backup times failed: ${(e as Error).message}`),
+      ),
+  });
+  scheduler.start();
+}
+
+function needScheduler(): Scheduler {
+  if (!scheduler) throw new Error("backups aren't available: the settings couldn't be read");
+  return scheduler;
+}
+
+async function backupStatus(): Promise<BackupStatus> {
+  const s = needScheduler();
+  const st = s.status();
+  return {
+    schedule: s.settings,
+    running: st.running,
+    progress: st.running ? await core.call("backupProgress").catch(() => null) : null,
+    queued: st.queued,
+    waitingForUnlock: st.waitingForUnlock,
+    next: st.next,
+    lastRun: st.lastRun,
+    lastOutcome: st.lastOutcome,
+    lastError: st.lastError,
+  };
 }
 
 async function state(): Promise<AppState> {
@@ -295,6 +351,7 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
     replacing = (await config.load()).storage?.seen?.vaultId ?? "";
     try {
       const r = await core.call("create", passphrase, await device(), testEnv.fastKdf);
+      scheduler?.unlocked();
       return { recoveryWords: r.recoveryWords, state: await state() };
     } finally {
       replacing = undefined;
@@ -335,6 +392,25 @@ const handlers: { [M in Method]: (...args: Params<M>) => Promise<Results[M]> } =
   async lock() {
     await core.call("lock");
     return state();
+  },
+
+  async backupNow() {
+    needScheduler().backupNow();
+    return backupStatus();
+  },
+
+  async cancelBackup() {
+    await core.call("cancelBackup");
+    return backupStatus();
+  },
+
+  backupStatus,
+
+  async setSchedule(schedule) {
+    const s = needScheduler();
+    await updateConfig((c) => ({ ...c, schedule }));
+    s.setSettings(schedule);
+    return backupStatus();
   },
 };
 
@@ -401,12 +477,19 @@ else {
     keychainProblem = await SafeStorageSecretStore.problem();
     serveRenderer();
     lockDownSessions();
+    await startScheduler().catch((e: unknown) =>
+      console.warn(`backups won't run: ${(e as Error).message}`),
+    );
     ipcMain.handle(CHANNEL, route);
     // The vault locks when the screen does, or the computer sleeps.
     for (const ev of ["lock-screen", "suspend"] as const)
       powerMonitor.on(ev as "suspend", () => void core.call("lock").catch(() => {}));
     // After a sleep a backup's lock may have expired: it is checked before the next write.
-    powerMonitor.on("resume", () => void core.call("wake").catch(() => {}));
+    // Runs that came due during the sleep start now (they find the vault locked, and wait for it).
+    powerMonitor.on("resume", () => {
+      void core.call("wake").catch(() => {});
+      scheduler?.poke();
+    });
     createWindow();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -415,5 +498,8 @@ else {
 
   // Quitting ends the core process, and the vault key with it.
   app.on("window-all-closed", () => app.quit());
-  app.on("will-quit", () => core.stop());
+  app.on("will-quit", () => {
+    scheduler?.stop();
+    core.stop();
+  });
 }

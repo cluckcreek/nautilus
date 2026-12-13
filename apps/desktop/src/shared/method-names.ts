@@ -14,6 +14,10 @@ export const METHOD_NAMES = [
   "confirmNewRecoveryKey",
   "cancelNewRecoveryKey",
   "lock",
+  "backupNow",
+  "cancelBackup",
+  "backupStatus",
+  "setSchedule",
 ] as const;
 
 export const CHANNEL = "nautilus";

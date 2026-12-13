@@ -4,7 +4,14 @@
  * isolated. Needs a display, a Secret Service keyring and an S3 emulator, so it runs in a
  * container: `pnpm --filter @nautilus/desktop test:e2e` (test/e2e.sh). Skipped otherwise.
  */
-import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,10 +19,13 @@ import {
   CreateBucketCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { StateDb } from "@nautilus/core";
 import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import type { BackupStatus, NautilusApi } from "../src/shared/api.js";
 import { afterEach, describe, expect, it } from "vitest";
 
 const enabled = process.env.NAUTILUS_E2E === "1";
@@ -259,6 +269,65 @@ describe.runIf(enabled)("desktop app", () => {
     await page.getByLabel("Recovery words").fill(fresh);
     await page.getByRole("button", { name: "Unlock" }).click();
     await unlocked(page);
+  });
+
+  it("backs up on request, waiting for the unlock when the vault is locked", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    let { app, page } = await launch(userData);
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+    const call = async (p: Page, m: "backupNow" | "backupStatus"): Promise<BackupStatus> => {
+      const r = await p.evaluate(
+        (m) => (window as unknown as { nautilus: NautilusApi }).nautilus[m](),
+        m,
+      );
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value;
+    };
+    const settled = (p: Page) =>
+      expect
+        .poll(async () => (await call(p, "backupStatus")).running, { timeout: 30_000 })
+        .toBeNull();
+    // The first scheduled run went at launch, and found the vault locked; once created, it ran
+    // and found nothing to back up.
+    await settled(page);
+    expect((await call(page, "backupStatus")).lastOutcome).toBe("nothing");
+    const config = JSON.parse(readFileSync(join(userData, "config.json"), "utf8")) as {
+      lastRun?: number;
+    };
+    expect(config.lastRun).toBeGreaterThan(0);
+    await close(app);
+
+    // Choose a folder (there's no screen for it yet: M1-16).
+    const source = mkdtempSync(join(tmpdir(), "nt-src-"));
+    mkdirSync(join(source, "docs"));
+    writeFileSync(join(source, "docs", "a.txt"), "hello from the e2e test\n");
+    const dbFile = readdirSync(join(userData, "state")).find((f) => /^[0-9a-f]{32}\.db$/.test(f))!;
+    const { db } = StateDb.open(join(userData, "state", dbFile), {
+      vaultId: Buffer.from(dbFile.slice(0, 32), "hex"),
+    });
+    db.addRoot(Buffer.from(source));
+    db.close();
+
+    // After a relaunch the vault is locked: "Back up now" waits for the passphrase.
+    ({ app, page } = await launch(userData));
+    await expect.poll(() => heading(page).textContent()).toBe("Unlock your vault");
+    let st: BackupStatus = await call(page, "backupNow");
+    await expect
+      .poll(async () => (st = await call(page, "backupStatus")).waitingForUnlock)
+      .toMatchObject({ reason: "manual" });
+    expect(st.schedule).toEqual({ intervalMinutes: 60, fullScanHours: 24 });
+    await unlock(page, "passphrase", PASS);
+    await unlocked(page);
+    await settled(page);
+    st = await call(page, "backupStatus");
+    expect([st.lastOutcome, st.lastError]).toEqual(["done", null]);
+    const listed = await s3.send(
+      new ListObjectsV2Command({ Bucket: bucket, Prefix: "snapshots/" }),
+    );
+    expect(listed.KeyCount).toBe(1);
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {

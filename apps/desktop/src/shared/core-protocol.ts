@@ -42,6 +42,37 @@ export interface CoreCalls {
   lock: [];
   /** The computer woke from sleep: a backup under way checks its lock before writing again. */
   wake: [];
+  /** One backup run of every root. `full`: a full rescan rather than only what changed. */
+  backup: [{ full: boolean }];
+  /** Cancels the run in progress, if any; it then ends "cancelled". */
+  cancelBackup: [];
+  /** The run in progress, or null. */
+  backupProgress: [];
+}
+
+/** How a backup run ended. Failures are errors instead. */
+export type BackupOutcome =
+  | {
+      outcome: "done";
+      snapshot: string;
+      files: number;
+      bytes: number;
+      newBytes: number;
+      /** Entries left out or left at an older version. */
+      issueCount: number;
+    }
+  /** The vault is locked: nothing ran. */
+  | { outcome: "locked" }
+  /** There is nothing to back up yet: no folders chosen. */
+  | { outcome: "nothing" }
+  | { outcome: "cancelled" };
+
+export interface BackupProgressInfo {
+  phase: string;
+  files?: number;
+  bytes?: number;
+  newBytes?: number;
+  packs?: number;
 }
 
 export interface CoreResults {
@@ -58,6 +89,9 @@ export interface CoreResults {
   cancelNewRecoveryKey: CancelOutcome;
   lock: void;
   wake: void;
+  backup: BackupOutcome;
+  cancelBackup: void;
+  backupProgress: BackupProgressInfo | null;
 }
 
 export type CoreMethod = keyof CoreCalls;

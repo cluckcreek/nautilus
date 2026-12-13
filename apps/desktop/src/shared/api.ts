@@ -12,6 +12,23 @@ import { METHOD_NAMES } from "./method-names.js";
 export const REGION = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
 export const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 
+/** How often backups run (M1-14). Kept in the app config. */
+export const ScheduleSchema = z.object({
+  /** Minutes between scheduled runs. */
+  intervalMinutes: z
+    .number()
+    .int()
+    .min(5)
+    .max(24 * 60),
+  /** A full rescan at least this often. */
+  fullScanHours: z
+    .number()
+    .int()
+    .min(1)
+    .max(7 * 24),
+});
+export type Schedule = z.infer<typeof ScheduleSchema>;
+
 const passphrase = z.string().min(1).max(1024);
 const words = z.string().min(1).max(1024);
 
@@ -39,6 +56,11 @@ export const methods = {
   /** Gives up on a new recovery key, and finds out whether it had been saved after all. */
   cancelNewRecoveryKey: z.tuple([]),
   lock: z.tuple([]),
+  /** Starts a backup run now, or once the one under way ends. */
+  backupNow: z.tuple([]),
+  cancelBackup: z.tuple([]),
+  backupStatus: z.tuple([]),
+  setSchedule: z.tuple([ScheduleSchema]),
 } as const;
 
 export type Method = keyof typeof methods;
@@ -87,6 +109,39 @@ export interface Results {
   confirmNewRecoveryKey: AppState;
   cancelNewRecoveryKey: { outcome: CancelOutcome; state: AppState };
   lock: AppState;
+  backupNow: BackupStatus;
+  cancelBackup: BackupStatus;
+  backupStatus: BackupStatus;
+  setSchedule: BackupStatus;
+}
+
+export interface BackupRequestInfo {
+  full: boolean;
+  reason: "schedule" | "manual" | "changes";
+}
+
+/** Where backups stand: what's running or waiting, and when the next one is due. */
+export interface BackupStatus {
+  schedule: Schedule;
+  running: BackupRequestInfo | null;
+  /** The run in progress, as far as it has got. */
+  progress: {
+    phase: string;
+    files?: number;
+    bytes?: number;
+    newBytes?: number;
+    packs?: number;
+  } | null;
+  /** Asked for during the current run: it starts when that ends. */
+  queued: BackupRequestInfo | null;
+  /** Waiting for the vault to be unlocked. */
+  waitingForUnlock: BackupRequestInfo | null;
+  /** When the next scheduled run is due (ms since the epoch). */
+  next: number | null;
+  lastRun: number | null;
+  lastOutcome: "done" | "nothing" | "failed" | "cancelled" | null;
+  /** Why the last run failed, if it did. */
+  lastError: string | null;
 }
 
 export type Params<M extends Method> = z.infer<(typeof methods)[M]>;
