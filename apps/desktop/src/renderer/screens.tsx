@@ -15,7 +15,7 @@ function Page({ title, lead, children }: { title: string; lead?: ReactNode; chil
   );
 }
 
-function ErrorLine({ text }: { text: string | null }) {
+export function ErrorLine({ text }: { text: string | null }) {
   return text ? (
     <p className="error" role="alert">
       {text}
@@ -32,7 +32,7 @@ function Notice({ text }: { text: string | null }) {
 }
 
 /** Runs an async action, tracking busy and error state. */
-function useAction() {
+export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = async (f: () => Promise<void>, onError: (e: unknown) => string) => {
@@ -507,11 +507,14 @@ export function Home({
   notice,
   onState,
   onReplaceRecovery,
+  children,
 }: {
   state: Extract<AppState, { stage: "unlocked" }>;
   notice: string | null;
   onState: SetState;
   onReplaceRecovery: () => void;
+  /** The backup, folder and restore sections. */
+  children?: ReactNode;
 }) {
   const { busy, error, run } = useAction();
   const { vault } = state;
@@ -545,6 +548,8 @@ export function Home({
           </button>
         </div>
       )}
+      {children}
+      <h2>Vault</h2>
       <dl className="facts">
         <dt>Bucket</dt>
         <dd>

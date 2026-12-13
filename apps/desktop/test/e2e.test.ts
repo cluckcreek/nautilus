@@ -5,15 +5,18 @@
  * container: `pnpm --filter @nautilus/desktop test:e2e` (test/e2e.sh). Skipped otherwise.
  */
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CreateBucketCommand,
@@ -355,6 +358,82 @@ describe.runIf(enabled)("desktop app", () => {
       expect(st.lastOutcome).toBe("done");
       expect(st.lastRun).toBeGreaterThan(before);
     }
+  });
+
+  it("adds a folder, backs it up, and restores it to another folder from the screens", async () => {
+    const userData = mkdtempSync(join(tmpdir(), "nt-"));
+    const bucket = await newBucket();
+    const { app, page } = await launch(userData);
+    await connect(page, bucket);
+    await typeWords(page, await createVault(page));
+    await unlocked(page);
+
+    const source = mkdtempSync(join(tmpdir(), "nt-src-"));
+    mkdirSync(join(source, "docs", "deep", "er"), { recursive: true });
+    writeFileSync(join(source, "docs", "a.txt"), "hello from the screens\n");
+    writeFileSync(join(source, "docs", "deep", "er", "b.bin"), randomBytes(700_000));
+    writeFileSync(join(source, "empty"), "");
+    writeFileSync(join(source, "docs", "noise.log"), "left out\n");
+    chmodSync(join(source, "docs", "a.txt"), 0o600);
+    const target = join(mkdtempSync(join(tmpdir(), "nt-to-")), "restored");
+    // The folder dialogs answer with these, in turn.
+    await app.evaluate(
+      ({ dialog }, picks) => {
+        dialog.showOpenDialog = (async () => ({
+          canceled: false,
+          filePaths: [picks.shift()!],
+        })) as unknown as typeof dialog.showOpenDialog;
+      },
+      [source, target],
+    );
+
+    const folders = page.getByRole("region", { name: "Folders" });
+    await folders.getByRole("button", { name: "Add a folder…" }).click();
+    await expect.poll(() => folders.locator(".roots").textContent()).toContain(source);
+    await folders.getByRole("button", { name: "Excludes", exact: true }).click();
+    await folders.getByLabel(`Leave out of ${source}`).fill("*.log");
+    await folders.getByRole("button", { name: "Save excludes" }).click();
+    await expect
+      .poll(() => folders.getByRole("button", { name: "Excludes (1)", exact: true }).count())
+      .toBe(1);
+
+    const backups = page.getByRole("region", { name: "Backups" });
+    await backups.getByRole("button", { name: "Back up now" }).click();
+    await expect
+      .poll(() => page.getByTestId("last-result").textContent(), { timeout: 30_000 })
+      .toMatch(/holds 3 files/);
+    await shot(page, "7-backed-up");
+
+    const restore = page.getByRole("region", { name: "Restore" });
+    await expect.poll(() => restore.locator("tbody tr").count(), { timeout: 15_000 }).toBe(1);
+    await restore.getByRole("button", { name: "Restore…" }).click();
+    await expect
+      .poll(() => page.getByTestId("restore-result").textContent(), { timeout: 30_000 })
+      .toMatch(/^Restored: 3 files/);
+    await shot(page, "8-restored");
+
+    // The same files, bytes, modes and times; the excluded one left out.
+    const into = join(target, basename(source));
+    const tree = (root: string) =>
+      readdirSync(root, { recursive: true, encoding: "utf8" })
+        .sort()
+        .map((rel) => {
+          const st = statSync(join(root, rel));
+          return {
+            rel,
+            dir: st.isDirectory(),
+            mode: st.mode & 0o777,
+            mtime: st.isDirectory() ? 0 : Math.floor(st.mtimeMs),
+            bytes: st.isDirectory() ? null : readFileSync(join(root, rel)).toString("base64"),
+          };
+        });
+    rmSync(join(source, "docs", "noise.log"));
+    expect(tree(into)).toEqual(tree(source));
+
+    // Removing the folder: the next run has nothing to back up.
+    await folders.getByRole("button", { name: "Remove" }).click();
+    await folders.getByRole("button", { name: "Stop backing it up" }).click();
+    await expect.poll(() => folders.textContent()).toContain("No folders yet");
   });
 
   it("flags a recovery key that was never confirmed, and fixes it with a new one", async () => {

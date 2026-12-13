@@ -18,6 +18,14 @@ export const METHOD_NAMES = [
   "cancelBackup",
   "backupStatus",
   "setSchedule",
+  "listRoots",
+  "addRoot",
+  "removeRoot",
+  "setExcludes",
+  "listSnapshots",
+  "restoreSnapshot",
+  "restoreStatus",
+  "cancelRestore",
 ] as const;
 
 export const CHANNEL = "nautilus";

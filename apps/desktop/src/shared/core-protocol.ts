@@ -3,7 +3,16 @@
  * the renderer never does. Vault keys exist only in the core process.
  */
 import type { AwsCredentials, DocumentId, VaultAnchor } from "@nautilus/core";
-import type { CancelOutcome, ErrorInfo, VaultInfo } from "./api.js";
+import type {
+  CancelOutcome,
+  ErrorInfo,
+  FlaggedFile,
+  RestoreResult,
+  RestoreStatus,
+  RootsInfo,
+  SnapshotsInfo,
+  VaultInfo,
+} from "./api.js";
 
 export interface StorageConfig {
   bucket: string;
@@ -48,6 +57,15 @@ export interface CoreCalls {
   cancelBackup: [];
   /** The run in progress, or null. */
   backupProgress: [];
+  listRoots: [];
+  /** `path`: a folder the user picked in main's dialog. */
+  addRoot: [path: string];
+  removeRoot: [id: number];
+  setExcludes: [rootId: number | null, patterns: string[]];
+  listSnapshots: [];
+  restore: [snapshot: string, into: string];
+  restoreStatus: [];
+  cancelRestore: [];
 }
 
 /** How a backup run ended. Failures are errors instead. */
@@ -60,8 +78,10 @@ export type BackupOutcome =
       newBytes: number;
       /** Entries left out or left at an older version. */
       issueCount: number;
+      /** The first 100 of them. */
+      issues: FlaggedFile[];
     }
-  /** The vault is locked: nothing ran. */
+  /** The vault is locked, or its recovery key not yet confirmed: nothing ran. */
   | { outcome: "locked" }
   /** There is nothing to back up yet: no folders chosen. */
   | { outcome: "nothing" }
@@ -92,6 +112,14 @@ export interface CoreResults {
   backup: BackupOutcome;
   cancelBackup: void;
   backupProgress: BackupProgressInfo | null;
+  listRoots: RootsInfo;
+  addRoot: RootsInfo;
+  removeRoot: RootsInfo;
+  setExcludes: RootsInfo;
+  listSnapshots: SnapshotsInfo;
+  restore: RestoreResult;
+  restoreStatus: RestoreStatus;
+  cancelRestore: void;
 }
 
 export type CoreMethod = keyof CoreCalls;

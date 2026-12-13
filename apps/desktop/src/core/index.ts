@@ -13,9 +13,13 @@ import {
   compileExclude,
   DEFAULT_EXCLUDES,
   defaultExcludedPaths,
+  listSnapshots,
+  printable,
   rebuildState,
+  restoreSnapshot,
   RollbackError,
   runBackup,
+  type RestoreReport,
   S3Store,
   StateDb,
   VAULT_JSON_KEY,
@@ -24,10 +28,16 @@ import {
   type VaultAnchor,
 } from "@nautilus/core";
 import { subscribe } from "@parcel/watcher";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import type { VaultInfo } from "../shared/api.js";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type {
+  FlaggedFile,
+  RestoreResult,
+  RootsInfo,
+  SnapshotsInfo,
+  VaultInfo,
+} from "../shared/api.js";
 import type {
   CoreCalls,
   CoreMethod,
@@ -171,8 +181,18 @@ interface Run {
 }
 let running: Run | null = null;
 
+/** The restore in progress, if any: locking the vault cancels it too. */
+interface Restoring {
+  snapshot: string;
+  abort: AbortController;
+  files: number;
+  bytes: number;
+}
+let restoring: Restoring | null = null;
+
 function lock(): void {
   running?.abort.abort();
+  restoring?.abort.abort();
   // Changes while locked go unseen: the watch starts afresh (with a full scan) at the next unlock.
   void watcher.stop();
   state?.close();
@@ -224,6 +244,118 @@ async function unlocked(v: UnlockedVault, d: DeviceInfo): Promise<void> {
   }
 }
 
+/** The open vault's state database, opening it again if that failed at unlock. */
+function needState(): StateDb {
+  const v = needVault();
+  if (!stateDir) throw new Error("no state folder was given");
+  if (!state) openState(v);
+  if (!state) throw new Error("the state database couldn't be opened (see the log)");
+  return state;
+}
+
+/** Most flagged files or failed entries sent to main: the counts say how many there were. */
+const LISTED = 100;
+const hexOf = (b: Uint8Array) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("hex");
+
+function rootsInfo(db: StateDb): RootsInfo {
+  return {
+    roots: db
+      .listRoots()
+      .map((r) => ({ id: r.id, path: printable(r.path), excludes: db.listExcludes(r.id) })),
+    excludes: db.listExcludes(null),
+    defaults: [...DEFAULT_EXCLUDES],
+  };
+}
+
+/** True if `p` is `dir` or inside it. */
+function within(dir: string, p: string): boolean {
+  const r = relative(dir, p);
+  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+}
+
+/** Adds a folder to back up: one main's dialog gave, so an absolute path to a folder. */
+async function addRoot(path: string): Promise<RootsInfo> {
+  const db = needState();
+  if (!isAbsolute(path)) throw new Error("the folder's path isn't absolute");
+  const full = resolve(path);
+  if (!(await stat(full)).isDirectory()) throw new Error(`${full} isn't a folder`);
+  // Nautilus's own folder (state, spool, settings) is never backed up.
+  if (stateDir && within(dirname(stateDir), full))
+    throw new Error("That folder is where Nautilus keeps its own data. Choose another one.");
+  db.addRoot(Buffer.from(full));
+  watchRoots();
+  return rootsInfo(db);
+}
+
+/** What a restore report says, for the user. */
+function restoreResult(
+  outcome: RestoreResult["outcome"],
+  into: string,
+  r: RestoreReport | undefined,
+): RestoreResult {
+  return {
+    outcome,
+    into,
+    files: r?.files ?? 0,
+    bytes: r?.bytes ?? 0,
+    renamed: r?.renamed.length ?? 0,
+    failed: (r?.failed ?? []).slice(0, LISTED),
+    failedCount: r?.failed.length ?? 0,
+  };
+}
+
+/** Restores a whole snapshot into a folder main's dialog gave. */
+async function restore(snapshot: string, into: string): Promise<RestoreResult> {
+  const v = needVault();
+  if (restoring) throw new Error("a restore is already running");
+  if (!isAbsolute(into)) throw new Error("the folder's path isn't absolute");
+  const run: Restoring = { snapshot, abort: new AbortController(), files: 0, bytes: 0 };
+  restoring = run;
+  try {
+    const r = await restoreSnapshot(v, {
+      snapshot,
+      into,
+      signal: run.abort.signal,
+      onProgress: (p) => {
+        run.files = p.files;
+        run.bytes = p.bytes;
+      },
+    });
+    return restoreResult("done", into, r);
+  } catch (e) {
+    if (run.abort.signal.aborted)
+      return restoreResult(
+        vault !== v || v.locked ? "locked" : "cancelled",
+        into,
+        (e as { report?: RestoreReport }).report,
+      );
+    throw e;
+  } finally {
+    if (restoring === run) restoring = null;
+  }
+}
+
+async function snapshots(): Promise<SnapshotsInfo> {
+  const v = needVault();
+  const listing = await listSnapshots(v);
+  // Revoked devices stay in the registry, so their snapshots still have a name.
+  const names = new Map(v.body.devices.map((d) => [hexOf(d.id), d.name]));
+  return {
+    snapshots: listing.snapshots
+      .map(({ name, snapshot: s }) => ({
+        name,
+        time: s.time,
+        device: names.get(hexOf(s.device)) ?? "an unknown device",
+        thisDevice: hexOf(s.device) === deviceId,
+        roots: s.roots.map((r) => printable(r.path)),
+        files: s.stats?.files ?? null,
+        bytes: s.stats?.bytes ?? null,
+      }))
+      .reverse(),
+    unreadable: listing.unreadable.length,
+  };
+}
+
 /** Wakes from sleep, for backup runs (runBackup's `wake`, M1-10) to check their lock. */
 export const wakeEvents = new EventTarget();
 
@@ -235,6 +367,9 @@ async function backup(full: boolean): Promise<BackupOutcome> {
   if (running) throw new Error("a backup is already running");
   if (!vault || vault.locked) return { outcome: "locked" };
   const v = vault;
+  // Not before the user has shown they kept the recovery key (spec §7.2): the run waits, as for an
+  // unlock, and main lets it go once the key is confirmed.
+  if (!v.recoveryConfirmed) return { outcome: "locked" };
   if (!stateDir) throw new Error("no state folder was given");
   // Opening it may have failed at unlock (it never stands in the way of that): try again.
   if (!state) openState(v);
@@ -281,6 +416,12 @@ async function backup(full: boolean): Promise<BackupOutcome> {
       bytes: r.stats.bytes,
       newBytes: r.stats.newBytes,
       issueCount: r.issueCount,
+      issues: r.issues.slice(0, LISTED).map((i): FlaggedFile => ({
+        root: printable(i.root),
+        path: printable(i.path),
+        reason: i.reason,
+        message: i.message,
+      })),
     };
   } catch (e) {
     if (run.abort.signal.aborted)
@@ -391,6 +532,51 @@ const handlers: { [M in CoreMethod]: (...a: CoreCalls[M]) => Promise<CoreResults
 
   async backupProgress() {
     return running ? (running.progress ?? { phase: "starting" }) : null;
+  },
+
+  async listRoots() {
+    return rootsInfo(needState());
+  },
+
+  addRoot,
+
+  async removeRoot(id) {
+    const db = needState();
+    // The run under way writes this folder's file state: removing it now would break that.
+    if (running) throw new Error("A backup is running. Wait for it to finish, or cancel it.");
+    db.removeRoot(id);
+    watchRoots();
+    return rootsInfo(db);
+  },
+
+  async setExcludes(rootId, patterns) {
+    const db = needState();
+    if (rootId !== null && !db.listRoots().some((r) => r.id === rootId))
+      throw new Error("that folder isn't being backed up any more");
+    db.setExcludes(
+      rootId,
+      patterns.map((p) => p.trim()).filter((p) => p !== ""),
+    );
+    // The watch dropped changes in what was excluded: the next run walks the folder in full.
+    watcher.rescan(rootId ?? undefined);
+    watchRoots();
+    return rootsInfo(db);
+  },
+
+  listSnapshots: snapshots,
+
+  restore,
+
+  async restoreStatus() {
+    return {
+      running: restoring
+        ? { snapshot: restoring.snapshot, files: restoring.files, bytes: restoring.bytes }
+        : null,
+    };
+  },
+
+  async cancelRestore() {
+    restoring?.abort.abort();
   },
 };
 
