@@ -19,6 +19,8 @@ import {
   type UnlockedVault,
   type VaultBody,
 } from "@nautilus/core";
+import { backupScenarios } from "./backup-scenarios.js";
+import { expect } from "./invariant.js";
 
 /** JSON-serializable, so it can cross to a child process. */
 export type Ctx = Record<string, string | number | boolean | null>;
@@ -56,15 +58,11 @@ export interface Scenario {
   check(c: CheckApi): Promise<void>;
   /** Errors a client that saw no fault may still end with. Any other error is a violation. */
   allowedErrors?: readonly string[];
+  /** Removes what `setup` made outside the store (temporary folders). */
+  teardown?(ctx: Ctx): Promise<void> | void;
 }
 
-export class InvariantViolation extends Error {
-  override name = "InvariantViolation";
-}
-
-function expect(cond: boolean, msg: string): asserts cond {
-  if (!cond) throw new InvariantViolation(msg);
-}
+export { InvariantViolation } from "./invariant.js";
 
 const KDF = ARGON2_TEST_PARAMS;
 const P1 = "old passphrase: correct horse";
@@ -466,4 +464,5 @@ export const scenarios: Record<string, Scenario> = {
       }
     },
   },
+  ...backupScenarios,
 };
