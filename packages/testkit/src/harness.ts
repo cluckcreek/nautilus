@@ -1,4 +1,5 @@
 import { fork } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MemoryStore } from "@nautilus/core";
@@ -58,6 +59,12 @@ const TYPED = new Set([
   "SlotDamagedError",
   "VaultExistsError",
   "OutcomeUnknownError",
+  "RequestRefusedError",
+  "LockedError",
+  "LockLostError",
+  "DeviceRevokedError",
+  "TreeReuseError",
+  "PackWriterError",
   "InjectedFailure",
 ]);
 const PROCESS_TIMEOUT_MS = 120_000;
@@ -115,9 +122,30 @@ export async function crashRun(
   return { ...(await execute(s, mode, plan)), seed, plan: text };
 }
 
+/** Runs `scenario` once with no faults at all. */
+export async function cleanRun(scenario: string | Scenario, mode: Mode = "in-process") {
+  const s = typeof scenario === "string" ? scenarios[scenario] : scenario;
+  if (!s) throw new Error(`unknown scenario ${String(scenario)}`);
+  return { ...(await execute(s, mode, () => undefined)), plan: "no fault" };
+}
+
 async function execute(s: Scenario, mode: Mode, plan: FaultPlan): Promise<RunResult> {
   const store = new MemoryStore();
   const ctx = await s.setup(store);
+  try {
+    return await executeIn(s, mode, plan, store, ctx);
+  } finally {
+    await s.teardown?.(ctx);
+  }
+}
+
+async function executeIn(
+  s: Scenario,
+  mode: Mode,
+  plan: FaultPlan,
+  store: MemoryStore,
+  ctx: Ctx,
+): Promise<RunResult> {
   const injector = new FaultInjector(store, plan);
   const outcomes = await (mode === "process"
     ? runProcesses(s, ctx, injector)
@@ -153,28 +181,48 @@ async function execute(s: Scenario, mode: Mode, plan: FaultPlan): Promise<RunRes
   return result;
 }
 
+/**
+ * Marks client `client` as finished, however it ended, for scenarios whose clients wait on each
+ * other through files in `ctx.dir`: a killed process can't say so itself.
+ */
+function markGone(ctx: Ctx, client: number): void {
+  if (typeof ctx.dir === "string")
+    try {
+      writeFileSync(join(ctx.dir, `mark-client${client}-gone`), "");
+    } catch {
+      // the folder is gone: nobody is waiting
+    }
+}
+
 async function runInProcess(s: Scenario, ctx: Ctx, injector: FaultInjector): Promise<Outcome[]> {
   return Promise.all(
     Array.from({ length: s.clients }, async (_, client): Promise<Outcome> => {
       const reports: Ctx[] = [];
       try {
-        await s.run({
-          store: injector.storeFor(client),
-          ctx,
-          client,
-          report: (d) => reports.push(d),
-        });
-        return { client, status: "ok", reports };
-      } catch (e) {
-        if (e instanceof CrashError || injector.isDead(client))
-          return { client, status: "crashed", reports };
-        const err = e as Error;
-        return {
-          client,
-          status: "error",
-          error: { name: err.name, message: err.message },
-          reports,
-        };
+        return await runOne();
+      } finally {
+        markGone(ctx, client);
+      }
+      async function runOne(): Promise<Outcome> {
+        try {
+          await s.run({
+            store: injector.storeFor(client),
+            ctx,
+            client,
+            report: (d) => reports.push(d),
+          });
+          return { client, status: "ok", reports };
+        } catch (e) {
+          if (e instanceof CrashError || injector.isDead(client))
+            return { client, status: "crashed", reports };
+          const err = e as Error;
+          return {
+            client,
+            status: "error",
+            error: { name: err.name, message: err.message },
+            reports,
+          };
+        }
       }
     }),
   );
@@ -190,7 +238,8 @@ function runProcesses(s: Scenario, ctx: Ctx, injector: FaultInjector): Promise<O
           let done: Outcome | undefined;
           const child = fork(clientEntry, [], {
             serialization: "advanced",
-            execArgv: [],
+            // node:sqlite (the state database) warns that it is experimental, in every child.
+            execArgv: ["--disable-warning=ExperimentalWarning"],
             stdio: ["ignore", "inherit", "inherit", "ipc"],
           });
           const timer = setTimeout(() => child.kill("SIGKILL"), PROCESS_TIMEOUT_MS);
@@ -217,6 +266,7 @@ function runProcesses(s: Scenario, ctx: Ctx, injector: FaultInjector): Promise<O
           });
           child.on("exit", (code, signal) => {
             clearTimeout(timer);
+            markGone(ctx, client);
             if (done) resolve(done);
             else if (signal === "SIGKILL" && injector.isDead(client))
               resolve({ client, status: "crashed", reports });

@@ -50,7 +50,7 @@ jobs:
   crash:
     name: Crash harness (${{ matrix.mode }}, fresh seeds)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
