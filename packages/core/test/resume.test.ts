@@ -4,7 +4,7 @@
  */
 import type { S3Client } from "@aws-sdk/client-s3";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -358,10 +358,14 @@ describe("resumable runs (M1-10)", () => {
   it("runs one at a time per spool folder, taking over from a process that ended", async () => {
     const t = await setup();
     // A run in progress elsewhere (this process stands in for it).
-    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), String(process.pid));
+    const booted = Math.round((Date.now() - uptime() * 1000) / 60_000);
+    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), `${process.pid} ${booted}`);
     await expect(t.run()).rejects.toThrow(/another backup run/);
+    // From before a restart: whoever has that process ID now, taken over.
+    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), `${process.pid} ${booted - 600}`);
+    await t.run();
     // Left by a process that has ended: taken over.
-    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), "999999999");
+    writeFileSync(join(t.spoolDir, "nautilus-run.lock"), `999999999 ${booted}`);
     const r = await t.run();
     expect(readdirSync(t.spoolDir)).toEqual([]);
     expect(await t.restored(r.snapshot)).toEqual(t.source());

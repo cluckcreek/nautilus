@@ -28,7 +28,8 @@
  * Memory: one folder listing per level of the tree being walked, the chunks of one file in flight,
  * and `uploads` packs being uploaded. Large files stream through the chunker.
  */
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { uptime } from "node:os";
 import { join } from "node:path";
 import { Chunker } from "../chunk/chunker.js";
 import { chunkId } from "../crypto/hash.js";
@@ -693,20 +694,24 @@ export async function runBackup(
 
 /**
  * One run at a time per spool folder: the next run resumes what's in it, so two at once would
- * take each other's packs. A file names the process holding it; one left by a process that has
- * ended is taken over.
+ * take each other's packs. A file names the process holding it and when the computer booted; one
+ * left by a process that has ended, or from before a restart (its process ID may be anyone's
+ * now), is taken over.
  */
 async function claimSpool(dir: string): Promise<() => Promise<void>> {
+  await mkdir(dir, { recursive: true });
   const path = join(dir, "nautilus-run.lock");
+  const booted = () => Math.round((Date.now() - uptime() * 1000) / 60_000); // minutes
   for (let tries = 0; tries < 3; tries++) {
     try {
-      await writeFile(path, String(process.pid), { flag: "wx" });
+      await writeFile(path, `${process.pid} ${booted()}`, { flag: "wx" });
       return () => rm(path, { force: true }).catch(() => {});
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    const pid = Number(await readFile(path, "utf8").catch(() => ""));
-    if (pid > 0 && (pid === process.pid || alive(pid)))
+    const [pid, boot] = (await readFile(path, "utf8").catch(() => "")).split(" ").map(Number);
+    const thisBoot = boot !== undefined && Math.abs(boot - booted()) <= 2;
+    if (pid! > 0 && thisBoot && (pid === process.pid || alive(pid!)))
       throw new NautilusError(`another backup run (process ${pid}) is using ${dir}`);
     await rm(path, { force: true });
   }
