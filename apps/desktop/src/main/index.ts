@@ -405,6 +405,8 @@ else {
     // The vault locks when the screen does, or the computer sleeps.
     for (const ev of ["lock-screen", "suspend"] as const)
       powerMonitor.on(ev as "suspend", () => void core.call("lock").catch(() => {}));
+    // After a sleep a backup's lock may have expired: it is checked before the next write.
+    powerMonitor.on("resume", () => void core.call("wake").catch(() => {}));
     createWindow();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

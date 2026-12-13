@@ -14,6 +14,7 @@ import {
   NautilusError,
   NotFoundError,
   RequestRefusedError,
+  TransientError,
 } from "../errors.js";
 import {
   OCTET_STREAM,
@@ -81,7 +82,14 @@ function mapError(e: unknown, key: string): never {
   // A 4xx answer to the only attempt proves nothing was written. After an SDK retry it doesn't:
   // an earlier attempt may have landed. 408 and 429 ask to try again, so they prove nothing either.
   const refused = s !== undefined && s >= 400 && s < 500 && s !== 408 && s !== 429 && s !== 409;
-  const E = refused && err.$metadata?.attempts === 1 ? RequestRefusedError : NautilusError;
+  // No answer at all (the network), a timeout, throttling or a server error: worth trying again.
+  const transient = s === undefined || s >= 500 || s === 408 || s === 429;
+  const E =
+    refused && err.$metadata?.attempts === 1
+      ? RequestRefusedError
+      : transient
+        ? TransientError
+        : NautilusError;
   throw new E(`S3 request failed for ${key}: ${code ?? String(e)}`, { cause: e });
 }
 

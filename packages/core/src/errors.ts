@@ -31,6 +31,13 @@ export class ConflictError extends NautilusError {}
 export class RequestRefusedError extends NautilusError {}
 
 /**
+ * Storage couldn't be reached, or asked to be tried again: the network is down, the request timed
+ * out, it was throttled (408, 429) or the server failed (5xx). The same request may well succeed
+ * later. Like any failed write, it may also have been applied.
+ */
+export class TransientError extends NautilusError {}
+
+/**
  * An update of vault.json failed in a way that doesn't show whether it was applied (spec §7.4).
  * Never tell the user it failed: after replacing a passphrase or recovery key, they must keep both
  * the old and the new one until this is known.

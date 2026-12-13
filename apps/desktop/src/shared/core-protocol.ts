@@ -40,6 +40,8 @@ export interface CoreCalls {
   confirmNewRecoveryKey: [words: string];
   cancelNewRecoveryKey: [];
   lock: [];
+  /** The computer woke from sleep: a backup under way checks its lock before writing again. */
+  wake: [];
 }
 
 export interface CoreResults {
@@ -55,6 +57,7 @@ export interface CoreResults {
   confirmNewRecoveryKey: void;
   cancelNewRecoveryKey: CancelOutcome;
   lock: void;
+  wake: void;
 }
 
 export type CoreMethod = keyof CoreCalls;
