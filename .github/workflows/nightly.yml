@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - run: pnpm build
-      - run: pnpm fuzz ${{ matrix.target }} --time ${{ inputs.fuzz-seconds || '3600' }}
+      - run: tools/ci/annotate-failure.sh "Fuzz ${{ matrix.target }}" pnpm fuzz ${{ matrix.target }} --time ${{ inputs.fuzz-seconds || '3600' }}
       - name: Upload crashing inputs
         if: failure()
         uses: actions/upload-artifact@v6
@@ -46,6 +46,15 @@ jobs:
           name: fuzz-crashers-${{ matrix.target }}
           path: packages/core/fuzz/.work/crashers/
           if-no-files-found: ignore
+      # Artifacts need a token to download; annotations don't (as in ci.yml).
+      - name: Annotate crashing inputs
+        if: failure()
+        working-directory: packages/core/fuzz/.work/crashers
+        run: |
+          for f in */*; do
+            [ -f "$f" ] || continue
+            echo "::error title=fuzz finding in ${f%%/*}::${f} ($(wc -c <"$f") bytes) base64 $(head -c 3000 "$f" | base64 -w0)"
+          done
 
   crash:
     name: Crash harness (${{ matrix.mode }}, fresh seeds)
@@ -64,7 +73,7 @@ jobs:
       - uses: ./.github/actions/setup
       # Without --from the CLI picks a random start seed and prints it; a failure prints the
       # seed and the command to replay it.
-      - run: pnpm crash --seeds ${{ matrix.seeds }} --mode ${{ matrix.mode }}
+      - run: tools/ci/annotate-failure.sh "Crash harness" pnpm crash --seeds ${{ matrix.seeds }} --mode ${{ matrix.mode }}
 
   gate:
     name: Restore-and-compare gate (5 GiB corpus, fresh seed)
@@ -92,7 +101,7 @@ jobs:
         run: |
           seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
           echo "Seed $seed; replay with NAUTILUS_GATE=1 NAUTILUS_GATE_SCALE=nightly NAUTILUS_GATE_SEED=$seed pnpm gate" | tee -a "$GITHUB_STEP_SUMMARY"
-          NAUTILUS_GATE_SEED=$seed pnpm vitest run --project restore-cli test/restore-gate.test.ts --testTimeout 14400000
+          NAUTILUS_GATE_SEED=$seed tools/ci/annotate-failure.sh "Gate seed $seed" pnpm vitest run --project restore-cli test/restore-gate.test.ts --testTimeout 14400000
 
   bench:
     name: Performance budget (10 GiB, 100k files)
@@ -116,7 +125,7 @@ jobs:
       - name: S3 emulator
         run: sh tools/ci/s3-emulator.sh
       - name: Benchmark
-        run: pnpm bench --gib 10 --small-files 100000 --json "$GITHUB_WORKSPACE/bench.json" --md "$GITHUB_WORKSPACE/bench.md" --check
+        run: tools/ci/annotate-failure.sh "Benchmark" pnpm bench --gib 10 --small-files 100000 --json "$GITHUB_WORKSPACE/bench.json" --md "$GITHUB_WORKSPACE/bench.md" --check
       - name: Summary
         if: always()
         run: test -f bench.md && cat bench.md >> "$GITHUB_STEP_SUMMARY" || true
@@ -137,7 +146,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
       - run: pnpm build
-      - run: pnpm vitest run --project core --testTimeout 600000
+      - run: tools/ci/annotate-failure.sh "Property tests" pnpm vitest run --project core --testTimeout 600000
         env:
           NAUTILUS_FC_RUNS: "10000"
 

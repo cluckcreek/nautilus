@@ -263,9 +263,15 @@ describe("CBOR properties", () => {
 });
 
 describe("vault body properties", () => {
-  it("parse(encode(b)) = b, unknown keys included (spec §7.3)", () => {
-    fc.assert(
-      fc.property(body, (b) => {
+  it("parse(encode(b)) = b, unknown keys included (spec §7.3)", async () => {
+    // Comparing up to 64 history entries makes this slow: 10,000 runs take over a minute on a CI
+    // runner. Run synchronously, that blocks the worker past vitest's fixed 60 s RPC timeout
+    // ("Timeout calling onTaskUpdate"), an unhandled error that fails the run, so let the event
+    // loop in every 100 cases.
+    let n = 0;
+    await fc.assert(
+      fc.asyncProperty(body, async (b) => {
+        if (++n % 100 === 0) await new Promise((r) => setImmediate(r));
         const enc = encodeVaultBody(b);
         expect(parseVaultBody(enc)).toEqual(b);
         expect(vaultBody(enc)).toBe(true);
